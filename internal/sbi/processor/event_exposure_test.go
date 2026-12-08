@@ -19,9 +19,9 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/internal/idgenerator"
 	"github.com/free5gc/smf/internal/sbi/consumer"
 	"github.com/free5gc/smf/pkg/factory"
-	"github.com/free5gc/util/idgenerator"
 )
 
 const (

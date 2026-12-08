@@ -15,6 +15,7 @@ type SeqAllocator struct {
 	max   uint32
 	next  uint32
 	inUse map[uint32]struct{}
+	store *sequenceStore
 }
 
 func NewSeqAllocator() *SeqAllocator {
@@ -37,6 +38,9 @@ func NewSeqAllocatorRange(minimum, maximum uint32) *SeqAllocator {
 func (a *SeqAllocator) Allocate() (uint32, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.store != nil {
+		return a.allocateDurable()
+	}
 
 	span := a.max - a.min + 1
 	for offset := uint32(0); offset < span; offset++ {

@@ -3,6 +3,7 @@ package consumer
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 
 	"github.com/pkg/errors"
@@ -188,15 +189,8 @@ func (s *nudmService) GetSmData(ctx context.Context, supi string,
 	request *SDM.GetSmDataRequest) (
 	[]models.Udm_SDM_SessionManagementSubscriptionData, error,
 ) {
-	var client *SDM.APIClient
-	for _, service := range s.consumer.Context().UDMProfile.NfServices {
-		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-			client = s.getSubscribeDataManagementClient(service.ApiPrefix)
-			if client != nil {
-				break
-			}
-		}
-	}
+	client := s.getSubscribeDataManagementClient(util.SearchNFServiceUri(&s.consumer.Context().UDMProfile,
+		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED))
 
 	if client == nil {
 		return nil, fmt.Errorf("sdm client failed")
@@ -219,15 +213,8 @@ func (s *nudmService) GetSmData(ctx context.Context, supi string,
 func (s *nudmService) Subscribe(ctx context.Context, smCtx *smf_context.SMContext, smPlmnID *models.PlmnIdNid) (
 	*models.ProblemDetails, error,
 ) {
-	var client *SDM.APIClient
-	for _, service := range s.consumer.Context().UDMProfile.NfServices {
-		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-			client = s.getSubscribeDataManagementClient(service.ApiPrefix)
-			if client != nil {
-				break
-			}
-		}
-	}
+	client := s.getSubscribeDataManagementClient(util.SearchNFServiceUri(&s.consumer.Context().UDMProfile,
+		models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED))
 
 	if client == nil {
 		return nil, fmt.Errorf("sdm client failed")
@@ -279,15 +266,8 @@ func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 	}
 
 	if s.consumer.Context().Ues.IsLastPduSession(smCtx.Supi) {
-		var client *SDM.APIClient
-		for _, service := range s.consumer.Context().UDMProfile.NfServices {
-			if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-				client = s.getSubscribeDataManagementClient(service.ApiPrefix)
-				if client != nil {
-					break
-				}
-			}
-		}
+		client := s.getSubscribeDataManagementClient(util.SearchNFServiceUri(&s.consumer.Context().UDMProfile,
+			models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED))
 
 		if client == nil {
 			return nil, fmt.Errorf("sdm client failed")
@@ -304,6 +284,11 @@ func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 
 		switch err := localErr.(type) {
 		case openapi.GenericOpenAPIError:
+			// The subscription may already be absent after UDM restart or a lost DELETE response.
+			if err.ErrorStatus == http.StatusNotFound {
+				s.consumer.Context().Ues.DeleteUe(smCtx.Supi)
+				return nil, nil
+			}
 			switch errModel := err.Model().(type) {
 			case SDM.UnsubscribeError:
 				return errModel.ProblemDetails, nil

@@ -1,8 +1,10 @@
 package sbi
 
 import (
+	nas_message "github.com/free5gc/nas/message"
 	"log"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -156,6 +158,35 @@ func (s *Server) HTTPUpdateSmContext(c *gin.Context) {
 	}
 
 	smContextRef := c.Params.ByName("smContextRef")
+	if key := c.GetHeader(releaseOperationHeader); key != "" {
+		if s.releaseReplay == nil {
+			c.AbortWithStatus(http.StatusPreconditionFailed)
+			return
+		}
+		if request.JsonData == nil || request.BinaryDataN1SmMessage == nil || request.BinaryDataN2SmInformation != nil {
+			c.AbortWithStatus(400)
+			return
+		}
+		n1 := request.BinaryDataN1SmMessage.Content
+		msg, err := nas_message.ParseGSM(n1)
+		if _, ok := msg.(*nas_message.PDUSessRelReq); err != nil || !ok {
+			c.AbortWithStatus(400)
+			return
+		}
+		data := request.JsonData
+		allowed := &models.Smf_PDUSess_SmContextUpdateData{
+			N1SmMsg: data.N1SmMsg, Pei: data.Pei, UeLocation: data.UeLocation, AnType: data.AnType,
+		}
+		if !reflect.DeepEqual(data, allowed) {
+			c.AbortWithStatus(400)
+			return
+		}
+		s.releaseReplay.handle(c, key, smContextRef, struct {
+			Data *models.Smf_PDUSess_SmContextUpdateData
+			N1   []byte
+		}{data, n1}, func() { s.Processor().HandlePDUSessionSMContextUpdate(c, request, smContextRef) })
+		return
+	}
 	s.Processor().HandlePDUSessionSMContextUpdate(c, request, smContextRef)
 }
 

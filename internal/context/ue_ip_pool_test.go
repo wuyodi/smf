@@ -79,3 +79,31 @@ func TestUeIPPool_ExcludeRange(t *testing.T) {
 		ueIPPool.Release(allocate)
 	}
 }
+
+func TestRestoredIPv4ReservationAndRelease(t *testing.T) {
+	for _, requested := range []net.IP{net.ParseIP("10.60.0.1"), net.ParseIP("10.60.0.1").To4(), net.ParseIP("::ffff:10.60.0.1")} {
+		p := context.NewUEIPPool(&factory.UEIPPool{Cidr: "10.60.0.0/30"})
+		require.Equal(t, net.IP{10, 60, 0, 1}, p.Allocate(requested))
+		require.Nil(t, p.Allocate(net.ParseIP("10.60.0.1")), "another session cannot reserve the restored IP")
+		for i := 0; i < 3; i++ {
+			require.NotEqual(t, net.IP{10, 60, 0, 1}, p.Allocate(nil))
+		}
+		require.Nil(t, p.Allocate(nil))
+		p.Release(net.ParseIP("10.60.0.1"))
+		require.Equal(t, net.IP{10, 60, 0, 1}, p.Allocate(nil), "release must return the same restored IP")
+	}
+}
+
+func TestUEPoolRejectsInvalidAddressesWithoutChangingOwnership(t *testing.T) {
+	p := context.NewUEIPPool(&factory.UEIPPool{Cidr: "0.0.0.0/30"})
+	require.Equal(t, net.IP{0, 0, 0, 0}, p.Allocate(nil))
+	for _, invalid := range []net.IP{{}, {1}, {1, 2, 3}, net.ParseIP("2001:db8::1"), net.ParseIP("10.60.0.1")} {
+		require.Nil(t, p.Allocate(invalid))
+		require.NotPanics(t, func() { p.Release(invalid) })
+		require.Equal(t, 3, p.Pool().Remain())
+	}
+	require.NotPanics(t, func() { p.Release(nil) })
+	require.Nil(t, p.Allocate(net.IPv4zero), "invalid release must not free another session's 0.0.0.0")
+	require.Equal(t, 3, p.Pool().Remain())
+	require.Nil(t, context.NewUEIPPool(&factory.UEIPPool{Cidr: "2001:db8::/64"}))
+}

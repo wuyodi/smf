@@ -35,8 +35,10 @@ func (p *Processor) RemoveSMContextFromAllNF(smContext *smf_context.SMContext, s
 		problemDetails, err := p.Consumer().UnSubscribe(smContext)
 		if problemDetails != nil {
 			smContext.Log.Errorf("SDM UnSubscription Failed Problem[%+v]", problemDetails)
+			return // Retain the inactive context and its counted reference until cleanup succeeds.
 		} else if err != nil {
 			smContext.Log.Errorf("SDM UnSubscription Error[%+v]", err)
+			return
 		} else {
 			smContext.SdmCounted = false
 		}
@@ -58,6 +60,21 @@ func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(
 		p.SendReleaseNotification(smContext)
 	}
 
+	if _, enabled := smf_context.SMFHARecoveryTime(); enabled {
+		if kind, pending := smContext.PendingChargingKind(); pending && kind != smf_context.CHARGING_RELEASE {
+			reports := smContext.UrrReports
+			usage := buildMultiUnitUsageFromUsageReport(smContext)
+			request, err := p.Consumer().BuildFinalChargingRequest(smContext, usage)
+			if err == nil {
+				err = smContext.SetChargingReleaseNext(request)
+			}
+			if err != nil {
+				smContext.UrrReports = reports
+				smContext.Log.Errorf("Retain Session for ordered charging cleanup: %v", err)
+				return
+			}
+		}
+	}
 	smf_context.RemoveSMContext(smContext.Ref)
 }
 

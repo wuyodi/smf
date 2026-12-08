@@ -100,9 +100,14 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	smContext.CheckState(smf_context.Active)
-	// Wait till the state becomes Active again
-	// TODO: implement waiting in concurrent architecture
+	if decision == nil {
+		c.Status(http.StatusBadRequest)
+		return
+	}
+	if !smContext.CheckState(smf_context.Active) {
+		c.Status(http.StatusConflict)
+		return
+	}
 
 	smContext.SetState(smf_context.ModificationPending)
 
@@ -127,11 +132,18 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 
 	smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
-	p.ActivateUPFSession(smContext, nil)
+	committed := false
+	p.ActivateUPFSession(smContext, func(_ *smf_context.SMContext, success bool) { committed = success })
+	if !committed {
+		// Keep uncertain rule changes pending; they must not become a clean HA checkpoint.
+		c.Status(http.StatusBadGateway)
+		return
+	}
 
 	smContext.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
 
 	smContext.PostRemoveDataPath()
+	smContext.SetState(smf_context.Active)
 
 	c.Status(http.StatusNoContent)
 }
