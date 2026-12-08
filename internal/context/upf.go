@@ -8,16 +8,17 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 
 	nasie "github.com/free5gc/nas/ie"
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/smf/internal/idgenerator"
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 	"github.com/free5gc/smf/pkg/factory"
-	"github.com/free5gc/util/idgenerator"
 )
 
 var upfPool sync.Map
@@ -83,6 +84,8 @@ type UPF struct {
 	cancelAssociation     context.CancelFunc
 	associationGeneration uint64
 	associationLifecycle  bool
+	draining              atomic.Bool
+	retired               atomic.Bool
 
 	upFunctionFeaturesMu sync.RWMutex
 	upFunctionFeatures   []byte
@@ -250,14 +253,23 @@ func (upf *UPF) EstablishAssociation(parent context.Context) context.Context {
 	if previousCancel != nil {
 		previousCancel()
 	}
+	_, retainOnLocalShutdown := SMFHARecoveryTime()
 	context.AfterFunc(associationContext, func() {
 		upf.associationMu.Lock()
-		if upf.associationGeneration == generation {
+		if upf.associationGeneration == generation && !(retainOnLocalShutdown && parent.Err() != nil) {
 			upf.associationState = AssociationDown
 		}
 		upf.associationMu.Unlock()
 	})
 	return associationContext
+}
+
+// LocalAssociationShutdown preserves the last known peer state for HA
+// checkpoint drain. Explicit peer loss/retirement still uses CancelAssociation.
+func (upf *UPF) LocalAssociationShutdown() {
+	if _, enabled := SMFHARecoveryTime(); !enabled {
+		upf.CancelAssociation()
+	}
 }
 
 // CancelAssociation synchronously marks the UPF disconnected, clears the
@@ -714,11 +726,11 @@ func RetrieveUPFNodeByNodeID(nodeID pfcptype.NodeID) *UPF {
 			curUPFNodeIdIP := curUPF.NodeID.ResolveNodeIdToIp().To4()
 			nodeIdIP := nodeID.ResolveNodeIdToIp().To4()
 			logger.CtxLog.Tracef("RetrieveUPF - upfNodeIdIP:[%+v], nodeIdIP:[%+v]", curUPFNodeIdIP, nodeIdIP)
-			if reflect.DeepEqual(curUPFNodeIdIP, nodeIdIP) {
+			if curUPFNodeIdIP != nil && nodeIdIP != nil && curUPFNodeIdIP.Equal(nodeIdIP) {
 				targetUPF = curUPF
 				return false
 			}
-		} else if reflect.DeepEqual(curUPF.NodeID, nodeID) {
+		} else if curUPF.NodeID.EqualsTo(&nodeID) {
 			targetUPF = curUPF
 			return false
 		}

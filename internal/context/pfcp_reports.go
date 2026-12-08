@@ -81,7 +81,7 @@ func usageReportFromIE(
 		return UsageReport{}, fmt.Errorf("decode grouped IE: %w", err)
 	}
 
-	var urrIDIE, volumeIE, triggerIE *ie.IE
+	var urrIDIE, volumeIE, triggerIE, sequenceIE *ie.IE
 	for _, child := range children {
 		if child == nil {
 			continue
@@ -89,6 +89,11 @@ func usageReportFromIE(
 		switch child.Type {
 		case ie.URRID:
 			urrIDIE = child
+		case ie.URSEQN:
+			if sequenceIE != nil {
+				return UsageReport{}, fmt.Errorf("duplicate Usage Report Sequence Number")
+			}
+			sequenceIE = child
 		case ie.VolumeMeasurement:
 			volumeIE = child
 		case ie.UsageReportTrigger:
@@ -110,12 +115,26 @@ func usageReportFromIE(
 	}
 
 	report := UsageReport{
-		UrrId:      urrID,
-		UpfId:      upfID,
-		ReportTpye: identityTriggerType(triggerIE),
+		UrrId:       urrID,
+		UpfId:       upfID,
+		ReportTypes: identityTriggerTypes(triggerIE),
+	}
+	if len(report.ReportTypes) > 0 {
+		report.ReportTpye = report.ReportTypes[0]
+	}
+	if len(report.ReportTypes) <= 1 {
+		report.ReportTypes = nil
+	}
+	if sequenceIE != nil {
+		sequence, err := sequenceIE.URSEQN()
+		if err != nil {
+			return UsageReport{}, fmt.Errorf("decode Usage Report Sequence Number for URR ID %d: %w", urrID, err)
+		}
+		report.URSEQN = &sequence
 	}
 	if override != "" {
 		report.ReportTpye = override
+		report.ReportTypes = nil
 	}
 	if volumeIE == nil {
 		logger.PduSessLog.Warnf("Usage Report missing Volume Measurement for URRID[%d]", urrID)
@@ -134,23 +153,21 @@ func usageReportFromIE(
 	return report, nil
 }
 
-func identityTriggerType(trigger *ie.IE) models.Chf_ConvCharging_TriggerType {
-	switch {
-	case trigger.HasVOLTH():
-		return models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD
-	case trigger.HasVOLQU():
-		return models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED
-	case trigger.HasQUVTI():
-		return models.Chf_ConvCharging_TriggerType_VALIDITY_TIME
-	case trigger.HasSTART():
-		return models.Chf_ConvCharging_TriggerType_START_OF_SERVICE_DATA_FLOW
-	case trigger.HasIMMER():
-		logger.PduSessLog.Trace("Reports Query by SMF, trigger should be filled later")
-		return ""
-	case trigger.HasTERMR():
-		return models.Chf_ConvCharging_TriggerType_FINAL
-	default:
-		logger.PduSessLog.Trace("Report is not a charging trigger")
-		return ""
+func identityTriggerTypes(trigger *ie.IE) []models.Chf_ConvCharging_TriggerType {
+	var types []models.Chf_ConvCharging_TriggerType
+	for _, candidate := range []struct {
+		present bool
+		kind    models.Chf_ConvCharging_TriggerType
+	}{
+		{trigger.HasVOLTH(), models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD},
+		{trigger.HasVOLQU(), models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED},
+		{trigger.HasQUVTI(), models.Chf_ConvCharging_TriggerType_VALIDITY_TIME},
+		{trigger.HasSTART(), models.Chf_ConvCharging_TriggerType_START_OF_SERVICE_DATA_FLOW},
+		{trigger.HasTERMR(), models.Chf_ConvCharging_TriggerType_FINAL},
+	} {
+		if candidate.present {
+			types = append(types, candidate.kind)
+		}
 	}
+	return types
 }

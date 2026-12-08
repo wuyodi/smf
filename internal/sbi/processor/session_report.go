@@ -2,6 +2,8 @@ package processor
 
 import (
 	"fmt"
+	"github.com/free5gc/smf/pkg/factory"
+	"time"
 
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -55,6 +57,13 @@ func (p *Processor) HandleSessionReportRequest(
 		return ie.CauseMandatoryIEIncorrect, remoteSEID
 	}
 
+	if p.chargingRecovery.Load() {
+		reportType, _ := request.ReportType.ReportType()
+		if reportType != 2 { // Only USAR; paging and other side effects remain gated.
+			return ie.CauseServiceNotSupported, remoteSEID
+		}
+	}
+
 	upf := smf_context.RetrieveUPFNodeByNodeID(upfNodeID)
 	if upf == nil {
 		logger.PfcpLog.Errorf("UPF[%s] not found", upfAddress)
@@ -64,6 +73,23 @@ func (p *Processor) HandleSessionReportRequest(
 		logger.PfcpLog.Warnf("PFCP Session Report Request rejected: %v", err)
 		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID
 	}
+
+	retention := factory.SmfConfig.GetPfcpReportReplayWindow()
+	reply, replay, replayErr := smContext.LookupPFCPReportReply(request, upf, time.Now(), retention)
+	if replayErr != nil {
+		logger.PfcpLog.Errorf("PFCP Session Report replay refused: %v", replayErr)
+		return ie.CauseSystemFailure, remoteSEID
+	}
+	if replay {
+		return ie.CauseRequestAccepted, reply.RemoteSEID
+	}
+	defer func() {
+		if cause == ie.CauseRequestAccepted {
+			reply.RemoteSEID = remoteSEID
+			reply.Expires = time.Now().Add(retention)
+			smContext.PFCPReportReplies = append(smContext.PFCPReportReplies, *reply)
+		}
+	}()
 
 	if request.ReportType.HasDLDR() && smContext.UpCnxState == models.Smf_PDUSess_UpCnxState_DEACTIVATED {
 		if request.DownlinkDataReport == nil {
@@ -96,7 +122,9 @@ func (p *Processor) HandleSessionReportRequest(
 			logger.PfcpLog.Errorf("decode PFCP Session Report Usage Report: %v", err)
 			return ie.CauseMandatoryIEIncorrect, remoteSEID
 		}
-		p.ReportUsageAndUpdateQuota(smContext)
+		if !p.chargingRecovery.Load() {
+			p.ReportUsageAndUpdateQuota(smContext)
+		}
 	}
 
 	return ie.CauseRequestAccepted, remoteSEID

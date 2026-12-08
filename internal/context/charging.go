@@ -1,8 +1,21 @@
 package context
 
 import (
+	"fmt"
 	"github.com/free5gc/openapi/models"
+	"math"
 )
+
+func (smContext *SMContext) NextChargingSequence() (int32, error) {
+	smContext.chargingReleaseMu.Lock()
+	defer smContext.chargingReleaseMu.Unlock()
+	if smContext.ChargingSequence < 0 || smContext.ChargingSequence > math.MaxInt32 {
+		return 0, fmt.Errorf("CHF invocation sequence exhausted or invalid")
+	}
+	sequence := int32(smContext.ChargingSequence)
+	smContext.ChargingSequence++
+	return sequence, nil
+}
 
 type ChargingLevel uint8
 
@@ -51,4 +64,28 @@ func (smContext *SMContext) BeginChargingRelease() bool {
 	}
 	smContext.chargingReleaseDone = true
 	return true
+}
+
+// PendingChargingRequest retains the exact invocation until a successful response.
+// The caller holds ChargingRequestMu; HA snapshots run after all activities settle.
+type PendingChargingRequest struct {
+	Kind    RequestType
+	URI     string
+	DataRef string
+	Body    *models.Chf_ConvCharging_ChargingDataRequest
+}
+
+func (smContext *SMContext) PendingChargingKind() (RequestType, bool) {
+	smContext.ChargingRequestMu.Lock()
+	defer smContext.ChargingRequestMu.Unlock()
+	if smContext.PendingCharging == nil {
+		return 0, false
+	}
+	return smContext.PendingCharging.Kind, true
+}
+
+func (smContext *SMContext) RetryChargingRelease() {
+	smContext.chargingReleaseMu.Lock()
+	defer smContext.chargingReleaseMu.Unlock()
+	smContext.chargingReleaseDone = false
 }

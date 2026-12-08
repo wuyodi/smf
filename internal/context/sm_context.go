@@ -14,9 +14,9 @@ import (
 	nasie "github.com/free5gc/nas/ie"
 	ngapie "github.com/free5gc/ngap/ie"
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/smf/internal/idgenerator"
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/pkg/factory"
-	"github.com/free5gc/util/idgenerator"
 )
 
 var (
@@ -84,8 +84,10 @@ func GetSMContextCount() uint64 {
 }
 
 type UsageReport struct {
-	UrrId uint32
-	UpfId string
+	// Nil distinguishes older reports without a sequence from sequence zero.
+	URSEQN *uint32 `json:",omitempty"`
+	UrrId  uint32
+	UpfId  string
 
 	TotalVolume    uint64
 	UplinkVolume   uint64
@@ -96,6 +98,8 @@ type UsageReport struct {
 	DownlinkPktNum uint64
 
 	ReportTpye models.Chf_ConvCharging_TriggerType
+	// ReportTypes preserves simultaneous triggers; nil keeps legacy single-trigger reports.
+	ReportTypes []models.Chf_ConvCharging_TriggerType `json:",omitempty"`
 }
 
 var TeidGenerator *idgenerator.IDGenerator
@@ -205,13 +209,19 @@ type SMContext struct {
 	UrrReportThreshold uint64
 	// Cache the usage reports, sent from UPF
 	// Those information will be included in CDR.
-	UrrReports []UsageReport
+	UrrReports        []UsageReport
+	PFCPReportReplies []PFCPReportReply
 
 	// Charging Related
 	ChargingDataRef string
 	// Each PDU session has a unique charging id
 	ChargingID    int32
 	RequestedUnit int32
+	// Next CHF invocation number; saved with the session before takeover.
+	ChargingSequence    int64
+	PendingCharging     *PendingChargingRequest
+	chargingReleaseNext *PendingChargingRequest
+	ChargingRequestMu   sync.Mutex
 
 	chargingReleaseMu   sync.Mutex
 	chargingReleaseDone bool
@@ -246,7 +256,7 @@ type SMContext struct {
 	T3592 *Timer
 
 	// lock
-	SMLock sync.Mutex
+	SMLock SessionMutex
 }
 
 func GenerateTEID() (uint32, error) {
@@ -400,6 +410,11 @@ func RemoveSMContext(ref string) {
 	if value, ok := smContextPool.Load(ref); ok {
 		smContext = value.(*SMContext)
 	} else {
+		return
+	}
+
+	if err := retainChargingRelease(smContext); err != nil {
+		smContext.Log.Errorf("Retain Session for unresolved charging cleanup: %v", err)
 		return
 	}
 

@@ -117,3 +117,31 @@ func TestStaticAnchorsKeepSeparateChargingUPFIdentity(t *testing.T) {
 	}
 	require.Equal(t, map[string]int32{"old-anchor": 100, "mec-anchor": 200}, volumes)
 }
+
+func TestChargingUpdateWithoutQuotaKeepsSessionActive(t *testing.T) {
+	initAssociationReleaseTestContext(t)
+	sm := smf_context.NewSMContext("imsi-208930000000509", 1)
+	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
+	sm.SetState(smf_context.Active)
+	p := &Processor{}
+	require.NotPanics(t, func() { p.applyChargingQuotaResponse(sm, nil) })
+	require.Equal(t, smf_context.Active, sm.State())
+	p.applyChargingQuotaResponse(sm, &models.Chf_ConvCharging_ChargingDataResponse{})
+	require.Equal(t, smf_context.Active, sm.State())
+}
+
+func TestCombinedFinalUsageDoesNotRequestCredit(t *testing.T) {
+	const upfID = "combined-upf"
+	sm := &smf_context.SMContext{
+		RequestedUnit: 4096,
+		ChargingInfo:  map[uint32]*smf_context.ChargingInfo{1: {RatingGroup: 5, UpfId: upfID, ChargingMethod: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING}},
+		UrrTable:      map[string]map[uint32]*smf_context.UrrEntry{upfID: {1: {Rule: &smf_context.URR{URRID: 1}, State: smf_context.RULE_CREATE, RefCount: 1}}},
+		UrrReports:    []smf_context.UsageReport{{UrrId: 1, UpfId: upfID, TotalVolume: 1008, ReportTpye: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD, ReportTypes: []models.Chf_ConvCharging_TriggerType{models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD, models.Chf_ConvCharging_TriggerType_FINAL}}},
+	}
+	usage := buildMultiUnitUsageFromUsageReport(sm)
+	require.Len(t, usage, 1)
+	require.Len(t, usage[0].UsedUnitContainer, 1)
+	require.Equal(t, int32(1008), usage[0].UsedUnitContainer[0].TotalVolume)
+	require.Len(t, usage[0].UsedUnitContainer[0].Triggers, 2)
+	require.Nil(t, usage[0].RequestedUnit)
+}

@@ -24,6 +24,9 @@ func (p *Processor) CreateChargingSession(smContext *smf_context.SMContext) {
 func (p *Processor) UpdateChargingSession(
 	smContext *smf_context.SMContext, urrList []*smf_context.URR, trigger models.Chf_ConvCharging_Trigger,
 ) {
+	if !p.resumePendingCharging(smContext) {
+		return
+	}
 	var multipleUnitUsage []models.Chf_ConvCharging_MultipleUnitUsage
 
 	for _, urr := range urrList {
@@ -61,14 +64,30 @@ func (p *Processor) UpdateChargingSession(
 }
 
 func (p *Processor) ReleaseChargingSession(smContext *smf_context.SMContext) {
+	if kind, pending := smContext.PendingChargingKind(); pending {
+		if !p.resumePendingCharging(smContext) {
+			return
+		}
+		if kind == smf_context.CHARGING_RELEASE {
+			smContext.BeginChargingRelease()
+			return
+		}
+	}
 	if !smContext.BeginChargingRelease() {
 		logger.ChargingLog.Debugf("Charging Data Request[Termination] already started for SMContext[%s]", smContext.Ref)
 		return
 	}
+	reports := smContext.UrrReports
 	multipleUnitUsage := buildMultiUnitUsageFromUsageReport(smContext)
 
 	_, problemDetails, err := p.Consumer().SendConvergedChargingRequest(smContext,
 		smf_context.CHARGING_RELEASE, multipleUnitUsage)
+	if problemDetails != nil || err != nil {
+		if _, pending := smContext.PendingChargingKind(); !pending {
+			smContext.UrrReports = reports
+			smContext.RetryChargingRelease()
+		}
+	}
 	if problemDetails != nil {
 		logger.ChargingLog.Errorf("Send Charging Data Request[Termination] Failed Problem[%+v]", problemDetails)
 	} else if err != nil {
@@ -80,6 +99,10 @@ func (p *Processor) ReleaseChargingSession(smContext *smf_context.SMContext) {
 
 // Report usage report to the CHF and update the URR with the charging information in the charging response
 func (p *Processor) ReportUsageAndUpdateQuota(smContext *smf_context.SMContext) {
+	if !p.resumePendingCharging(smContext) {
+		return
+	}
+	reports := smContext.UrrReports
 	multipleUnitUsage := buildMultiUnitUsageFromUsageReport(smContext)
 
 	if len(multipleUnitUsage) == 0 {
@@ -90,73 +113,89 @@ func (p *Processor) ReportUsageAndUpdateQuota(smContext *smf_context.SMContext) 
 	rsp, problemDetails, errSendConvergedChargingRequest := p.Consumer().SendConvergedChargingRequest(smContext,
 		smf_context.CHARGING_UPDATE, multipleUnitUsage)
 
+	if problemDetails != nil || errSendConvergedChargingRequest != nil {
+		if _, pending := smContext.PendingChargingKind(); !pending {
+			smContext.UrrReports = reports
+		}
+	}
 	if problemDetails != nil {
 		logger.ChargingLog.Errorf("Send Charging Data Request[Update] Failed Problem[%+v]", problemDetails)
 	} else if errSendConvergedChargingRequest != nil {
 		logger.ChargingLog.Errorf("Send Charging Data Request[Update] Error[%+v]", errSendConvergedChargingRequest)
 	} else {
-		var pfcpResponseStatus smf_context.PFCPSessionResponseStatus
+		p.applyChargingQuotaResponse(smContext, rsp)
+	}
+}
 
-		upfUrrMap := make(map[string][]*smf_context.URR)
+func (p *Processor) applyChargingQuotaResponse(smContext *smf_context.SMContext, rsp *models.Chf_ConvCharging_ChargingDataResponse) {
+	// An accepted offline update may have no response body or granted quota.
+	if rsp == nil {
+		return
+	}
+	var pfcpResponseStatus smf_context.PFCPSessionResponseStatus
 
-		logger.ChargingLog.Infof("Send Charging Data Request[Update] successfully")
-		smContext.SetState(smf_context.PFCPModification)
+	upfUrrMap := make(map[string][]*smf_context.URR)
 
-		p.updateGrantedQuota(smContext, rsp.MultipleUnitInformation)
-		// Usually only the anchor UPF need	to be updated
-		for upfId, entries := range smContext.UrrTable {
-			for _, entry := range entries {
-				if entry.State == smf_context.RULE_UPDATE {
-					upfUrrMap[upfId] = append(upfUrrMap[upfId], entry.Rule)
-				}
+	logger.ChargingLog.Infof("Send Charging Data Request[Update] successfully")
+
+	p.updateGrantedQuota(smContext, rsp.MultipleUnitInformation)
+	// Usually only the anchor UPF need	to be updated
+	for upfId, entries := range smContext.UrrTable {
+		for _, entry := range entries {
+			if entry.State == smf_context.RULE_UPDATE {
+				upfUrrMap[upfId] = append(upfUrrMap[upfId], entry.Rule)
 			}
 		}
+	}
 
-		if len(upfUrrMap) == 0 {
-			logger.ChargingLog.Infof("Do not have urr that need to update charging information")
-			return
+	if len(upfUrrMap) == 0 {
+		logger.ChargingLog.Infof("Do not have urr that need to update charging information")
+		return
+	}
+
+	previousState := smContext.State()
+	smContext.SetState(smf_context.PFCPModification)
+	defer smContext.SetState(previousState)
+
+	for upfId, urrList := range upfUrrMap {
+		logger.ChargingLog.Debugf("Sending PFCP Session Modification to UpfId=%s with %d URRs", upfId, len(urrList))
+		for _, urr := range urrList {
+			logger.ChargingLog.Debugf("URR[%d]: VolumeQuota=%d, Trigger.Volqu=%v",
+				urr.URRID, urr.VolumeQuota, urr.ReportingTrigger.HasVOLQU())
 		}
 
-		for upfId, urrList := range upfUrrMap {
-			logger.ChargingLog.Debugf("Sending PFCP Session Modification to UpfId=%s with %d URRs", upfId, len(urrList))
-			for _, urr := range urrList {
-				logger.ChargingLog.Debugf("URR[%d]: VolumeQuota=%d, Trigger.Volqu=%v",
-					urr.URRID, urr.VolumeQuota, urr.ReportingTrigger.HasVOLQU())
-			}
-
-			upf := smf_context.GetUpfById(upfId)
-			if upf == nil {
-				logger.PduSessLog.Warnf("Cound not find upf %s", upfId)
-				continue
-			}
-			response, requestErr := p.sendSessionModificationRequest(smContext, &PFCPState{
-				upf: upf, urrList: urrList,
-			})
-			if requestErr != nil {
-				logger.PduSessLog.Warnf("Sending PFCP Session Modification Request to AN UPF error: %+v", requestErr)
+		upf := smf_context.GetUpfById(upfId)
+		if upf == nil {
+			logger.PduSessLog.Warnf("Cound not find upf %s", upfId)
+			continue
+		}
+		response, requestErr := p.sendSessionModificationRequest(smContext, &PFCPState{
+			upf: upf, urrList: urrList,
+		})
+		if requestErr != nil {
+			logger.PduSessLog.Warnf("Sending PFCP Session Modification Request to AN UPF error: %+v", requestErr)
+			pfcpResponseStatus = smf_context.SessionUpdateFailed
+		} else {
+			cause, causeErr := response.Cause.Cause()
+			if causeErr != nil || cause != ie.CauseRequestAccepted {
+				logger.PduSessLog.Warnf(
+					"Received PFCP Session Modification Not Accepted Response from AN UPF: cause=%d err=%v",
+					cause, causeErr,
+				)
 				pfcpResponseStatus = smf_context.SessionUpdateFailed
 			} else {
-				cause, causeErr := response.Cause.Cause()
-				if causeErr != nil || cause != ie.CauseRequestAccepted {
-					logger.PduSessLog.Warnf(
-						"Received PFCP Session Modification Not Accepted Response from AN UPF: cause=%d err=%v",
-						cause, causeErr,
-					)
-					pfcpResponseStatus = smf_context.SessionUpdateFailed
-				} else {
-					logger.PduSessLog.Infoln("Received PFCP Session Modification Accepted Response")
-					pfcpResponseStatus = smf_context.SessionUpdateSuccess
-				}
+				logger.PduSessLog.Infoln("Received PFCP Session Modification Accepted Response")
+				pfcpResponseStatus = smf_context.SessionUpdateSuccess
 			}
+		}
 
-			switch pfcpResponseStatus {
-			case smf_context.SessionUpdateSuccess:
-				logger.PfcpLog.Traceln("In case SessionUpdateSuccess")
-				smContext.SetState(smf_context.Active)
-			case smf_context.SessionUpdateFailed:
-				logger.PfcpLog.Traceln("In case SessionUpdateFailed")
-				smContext.SetState(smf_context.Active)
-			}
+		switch pfcpResponseStatus {
+		case smf_context.SessionUpdateSuccess:
+			logger.PfcpLog.Traceln("In case SessionUpdateSuccess")
+			smContext.SetState(smf_context.Active)
+		case smf_context.SessionUpdateFailed:
+			logger.PfcpLog.Traceln("In case SessionUpdateFailed")
+			smContext.SetState(smf_context.Active)
 		}
 	}
 }
@@ -176,7 +215,11 @@ func buildMultiUnitUsageFromUsageReport(
 	ratingGroupUnitUsagesMap = make(map[usageKey]models.Chf_ConvCharging_MultipleUnitUsage)
 	for _, ur := range smContext.UrrReports {
 		logger.ChargingLog.Debugf("Processing Usage Report: URR ID=%d, ReportType=%s", ur.UrrId, ur.ReportTpye)
-		if ur.ReportTpye != "" {
+		reportTypes := ur.ReportTypes
+		if len(reportTypes) == 0 && ur.ReportTpye != "" {
+			reportTypes = []models.Chf_ConvCharging_TriggerType{ur.ReportTpye}
+		}
+		if len(reportTypes) != 0 {
 			var triggers []models.Chf_ConvCharging_Trigger
 
 			chgInfo := smContext.ChargingInfo[ur.UrrId]
@@ -214,21 +257,14 @@ func buildMultiUnitUsageFromUsageReport(
 					ur.UrrId, chgInfo.RatingGroup, ur.UpfId, chgInfo.UpfId, ur.ReportTpye)
 			}
 
-			if chgInfo.ChargingLevel == smf_context.FlowCharging &&
-				ur.ReportTpye == models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT {
-				triggers = []models.Chf_ConvCharging_Trigger{
-					{
-						TriggerType:     ur.ReportTpye,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_DEFERRED_REPORT,
-					},
+			final := false
+			for _, kind := range reportTypes {
+				category := models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT
+				if chgInfo.ChargingLevel == smf_context.FlowCharging && kind == models.Chf_ConvCharging_TriggerType_VOLUME_LIMIT {
+					category = models.Chf_ConvCharging_TriggerCategory_DEFERRED_REPORT
 				}
-			} else {
-				triggers = []models.Chf_ConvCharging_Trigger{
-					{
-						TriggerType:     ur.ReportTpye,
-						TriggerCategory: models.Chf_ConvCharging_TriggerCategory_IMMEDIATE_REPORT,
-					},
-				}
+				triggers = append(triggers, models.Chf_ConvCharging_Trigger{TriggerType: kind, TriggerCategory: category})
+				final = final || kind == models.Chf_ConvCharging_TriggerType_FINAL
 			}
 
 			rg := chgInfo.RatingGroup
@@ -258,7 +294,7 @@ func buildMultiUnitUsageFromUsageReport(
 			// Preserve final usage, but request credit only for a live service.
 			// A later live report can share a group with an earlier final report.
 			if chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING &&
-				ur.ReportTpye != models.Chf_ConvCharging_TriggerType_FINAL &&
+				!final &&
 				len(getUrrsByRg(smContext, upfID, rg)) != 0 {
 				unitUsage.RequestedUnit = &models.Chf_ConvCharging_RequestedUnit{
 					TotalVolume: smContext.RequestedUnit, DownlinkVolume: smContext.RequestedUnit,
@@ -299,4 +335,21 @@ func getUrrsByRg(smContext *smf_context.SMContext, upfId string, rg int32) []*sm
 	}
 
 	return foundUrrs
+}
+
+// Resolve the immutable old invocation before consuming newly arrived reports.
+func (p *Processor) resumePendingCharging(smContext *smf_context.SMContext) bool {
+	kind, pending := smContext.PendingChargingKind()
+	if !pending {
+		return true
+	}
+	rsp, pd, err := p.Consumer().RetryPendingChargingRequest(smContext)
+	if pd != nil || err != nil {
+		logger.ChargingLog.Error("Pending CHF invocation remains unresolved; retaining new usage")
+		return false
+	}
+	if kind == smf_context.CHARGING_UPDATE {
+		p.applyChargingQuotaResponse(smContext, rsp)
+	}
+	return true
 }

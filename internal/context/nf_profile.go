@@ -1,11 +1,11 @@
 package context
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/smf/pkg/factory"
+	"github.com/free5gc/util/serviceuri"
 )
 
 type NFProfile struct {
@@ -30,20 +30,16 @@ func (c *SMFContext) SetupNFProfile(nfProfileconfig *factory.Config) {
 
 	// set NFServices
 	c.NfProfile.NFServices = new([]models.Nrf_NFMgmt_NFService)
+	addr := serviceuri.NewAddressing(c.RegisterIPv4)
 	for _, serviceName := range nfProfileconfig.Configuration.ServiceNameList {
 		*c.NfProfile.NFServices = append(*c.NfProfile.NFServices, models.Nrf_NFMgmt_NFService{
-			ServiceInstanceId: GetSelf().NfInstanceID + serviceName,
+			ServiceInstanceId: c.NfInstanceID + serviceName,
 			ServiceName:       models.Nrf_NFMgmt_ServiceName(serviceName),
 			Versions:          *c.NfProfile.NFServiceVersion,
-			Scheme:            GetSelf().URIScheme,
+			Scheme:            c.URIScheme,
 			NfServiceStatus:   models.Nrf_NFMgmt_NFServiceStatus_REGISTERED,
-			ApiPrefix:         fmt.Sprintf("%s://%s:%d", GetSelf().URIScheme, GetSelf().RegisterIPv4, GetSelf().SBIPort),
-			IpEndPoints: []models.Nrf_NFMgmt_IpEndPoint{
-				{
-					Ipv4Address: GetSelf().RegisterIPv4,
-					Port:        int32(GetSelf().SBIPort),
-				},
-			},
+			Fqdn:              addr.FQDN,
+			IpEndPoints:       addr.IpEndPoints(int32(c.SBIPort)),
 		})
 	}
 

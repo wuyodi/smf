@@ -12,6 +12,7 @@ import (
 
 func (s *Server) getUPIRoutes() []Route {
 	return []Route{
+		{Name: "SetUPFDrain", Method: http.MethodPut, Pattern: "/upNodesLinks/:upNodeRef/drain", APIFunc: s.SetUPFDrain},
 		{
 			Name:    "Index",
 			Method:  http.MethodGet,
@@ -97,8 +98,16 @@ func (s *Server) DeleteUpNodeLink(c *gin.Context) {
 		defer upi.Mu.Unlock()
 		if upNode, ok := upi.UPNodes[upNodeRef]; ok {
 			if upNode.Type == smf_context.UPNODE_UPF && upNode.UPF != nil {
-				go s.Processor().ReleaseAllResourcesOfUPF(upNode.UPF)
-				upNode.UPF.CancelAssociation()
+				if len(upi.UPFs) <= 1 {
+					c.JSON(http.StatusConflict, gin.H{"error": "at least one UPF must remain"})
+					return
+				}
+				allocated, drained := upNode.UPF.DrainStatus()
+				if !drained {
+					c.JSON(http.StatusConflict, gin.H{"error": "UPF must be drained before deletion", "allocatedAddresses": allocated})
+					return
+				}
+				upNode.UPF.Retire()
 			}
 			upi.UpNodeDelete(upNodeRef)
 			c.JSON(http.StatusOK, gin.H{"status": "OK"})
@@ -108,4 +117,29 @@ func (s *Server) DeleteUpNodeLink(c *gin.Context) {
 			c.JSON(statusCode, gin.H{})
 		}
 	}
+}
+
+func (s *Server) SetUPFDrain(c *gin.Context) {
+	if smf_context.GetSelf().ULCLSupport {
+		c.JSON(http.StatusConflict, gin.H{"error": "UPF drain does not yet support ULCL"})
+		return
+	}
+	var request struct {
+		Draining *bool `json:"draining"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil || request.Draining == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "draining boolean is required"})
+		return
+	}
+	upi := smf_context.GetUserPlaneInformation()
+	upi.Mu.Lock()
+	defer upi.Mu.Unlock()
+	node := upi.UPFs[c.Param("upNodeRef")]
+	if node == nil || node.UPF == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "UPF not found"})
+		return
+	}
+	node.UPF.SetDraining(*request.Draining)
+	allocated, drained := node.UPF.DrainStatus()
+	c.JSON(http.StatusOK, gin.H{"draining": node.UPF.IsDraining(), "allocatedAddresses": allocated, "drained": drained})
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/free5gc/openapi/nrf/NFDisc"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/util"
 )
 
 type nbsfService struct {
@@ -57,11 +58,10 @@ func (s *nbsfService) BSFSelection() (string, error) {
 
 	// Select first BSF instance and find management service URI
 	bsfProfile := res.Nrf_NFDisc_SearchResult.NfInstances[0]
-	for _, service := range bsfProfile.NfServices {
-		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NBSF_MANAGEMENT &&
-			service.NfServiceStatus == models.Nrf_NFMgmt_NFServiceStatus_REGISTERED {
-			return service.ApiPrefix, nil
-		}
+	uri := util.SearchNFServiceUri(&bsfProfile, models.Nrf_NFMgmt_ServiceName_NBSF_MANAGEMENT,
+		models.Nrf_NFMgmt_NFServiceStatus_REGISTERED)
+	if uri != "" {
+		return uri, nil
 	}
 
 	return "", fmt.Errorf("BSF management service not found")

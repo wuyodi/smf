@@ -12,11 +12,12 @@ import (
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/nrf/NFDisc"
 	"github.com/free5gc/openapi/nrf/NFMgmt"
-	"github.com/free5gc/openapi/udm/SDM"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/util"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 	"github.com/free5gc/util/nfheartbeat"
+	"github.com/free5gc/util/serviceuri"
 )
 
 const registerRetryInterval = 2 * time.Second
@@ -215,11 +216,14 @@ func (s *nnrfService) buildNfProfile(smfContext *smf_context.SMFContext) (
 	}
 
 	// set nfProfile
+	addr := serviceuri.NewAddressing(smfContext.RegisterIPv4)
 	profile = models.Nrf_NFMgmt_NFProfile{
 		NfInstanceId:  smfContext.NfInstanceID,
 		NfType:        models.Nrf_NFMgmt_NFType_SMF,
 		NfStatus:      models.Nrf_NFMgmt_NFStatus_REGISTERED,
-		Ipv4Addresses: []string{smfContext.RegisterIPv4},
+		Fqdn:          addr.FQDN,
+		Ipv4Addresses: addr.IPv4Addresses,
+		Ipv6Addresses: addr.IPv6Addresses,
 		NfServices:    *smfProfile.NFServices,
 		SmfInfo:       smfProfile.SMFInfo,
 		SNssais:       sNssais,
@@ -373,12 +377,8 @@ func (s *nnrfService) SendNFDiscoveryUDM() (*models.ProblemDetails, error) {
 		}
 		smfContext.UDMProfile = result.NfInstances[0]
 
-		var client *SDM.APIClient
-		for _, service := range smfContext.UDMProfile.NfServices {
-			if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-				client = s.consumer.nudmService.getSubscribeDataManagementClient(service.ApiPrefix)
-			}
-		}
+		client := s.consumer.nudmService.getSubscribeDataManagementClient(util.SearchNFServiceUri(&smfContext.UDMProfile,
+			models.Nrf_NFMgmt_ServiceName_NUDM_SDM, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED))
 		if client == nil {
 			logger.ConsumerLog.Traceln("Get Subscribe Data Management Client Failed")
 			return nil, fmt.Errorf("get Subscribe Data Management Client Failed")
