@@ -98,12 +98,18 @@ type UsageReport struct {
 	ReportTpye models.Chf_ConvCharging_TriggerType
 }
 
-var TeidGenerator *idgenerator.IDGenerator
+var TeidGenerator sessionIDAllocator
 
 type SMContext struct {
 	*models.Smf_PDUSess_SmContextCreateData
 
 	Ref string
+	// PersistenceAttempted is guarded by SMLock. A timed-out write may still
+	// have reached MongoDB, so release must remove that record as well.
+	PersistenceAttempted bool
+	// These belong to this process's claim and are guarded by SMLock.
+	OwnershipGeneration int64
+	OwnershipOperation  string
 
 	LocalSEID  uint64
 	RemoteSEID uint64
@@ -150,6 +156,7 @@ type SMContext struct {
 	CommunicationClientApiPrefix string
 
 	AMFProfile         models.Nrf_NFDisc_NFProfile
+	SelectedUDMProfile models.Nrf_NFDisc_NFProfile
 	SelectedPCFProfile models.Nrf_NFDisc_NFProfile
 	SelectedCHFProfile models.Nrf_NFDisc_NFProfile
 	SmStatusNotifyUri  string
@@ -186,9 +193,9 @@ type SMContext struct {
 
 	// QoS
 	defRuleID               uint8
-	QoSRuleIDGenerator      *idgenerator.IDGenerator
-	PacketFilterIDGenerator *idgenerator.IDGenerator
-	QFIGenerator            *idgenerator.IDGenerator
+	QoSRuleIDGenerator      sessionIDAllocator
+	PacketFilterIDGenerator sessionIDAllocator
+	QFIGenerator            sessionIDAllocator
 	PCCRuleIDToQoSRuleID    map[string]uint8
 	qosDataToQFI            map[string]uint8
 	PacketFilterIDToNASPFID map[string]uint8
@@ -197,7 +204,7 @@ type SMContext struct {
 	AdditionalQosFlows      map[uint8]*QoSFlow // Key: qfi
 
 	// URR
-	UrrIDGenerator     *idgenerator.IDGenerator
+	UrrIDGenerator     sessionIDAllocator
 	UrrIdMap           map[UrrType]uint32
 	UrrTable           map[string]map[uint32]*UrrEntry
 	UrrTableMutex      sync.RWMutex
@@ -278,11 +285,30 @@ func ResolveRef(id string, pduSessID int32) (string, error) {
 }
 
 func NewSMContext(id string, pduSessID int32) *SMContext {
-	smContext := new(SMContext)
-	// Create Ref and identifier
-	smContext.Ref = uuid.New().URN()
+	smContext := newSMContext(id, pduSessID, uuid.New().URN())
+	var allocated []*uint32
+	for _, teid := range []*uint32{&smContext.LocalDLTeid, &smContext.LocalULTeid,
+		&smContext.LocalULTeidForSplitPDUSession, &smContext.LocalDLTeidForSplitPDUSession} {
+		value, err := GenerateTEID()
+		if err != nil {
+			for _, previous := range allocated {
+				ReleaseTEID(*previous)
+			}
+			return nil
+		}
+		*teid = value
+		allocated = append(allocated, teid)
+	}
+	recoveryPublishMu.Lock()
+	defer recoveryPublishMu.Unlock()
 	smContextPool.Store(smContext.Ref, smContext)
 	canonicalRef.Store(canonicalName(id, pduSessID), smContext.Ref)
+	return smContext
+}
+
+func newSMContext(id string, pduSessID int32, ref string) *SMContext {
+	smContext := new(SMContext)
+	smContext.Ref = ref
 
 	smContext.Log = logger.PduSessLog.WithFields(logrus.Fields{
 		logger.FieldSupi:         id,
@@ -347,39 +373,22 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
 		}
 	}
 
-	var err error
-	smContext.LocalDLTeid, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalULTeid, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalULTeidForSplitPDUSession, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.LocalDLTeidForSplitPDUSession, err = GenerateTEID()
-	if err != nil {
-		return nil
-	}
-
-	smContext.NrdcIndicator = false
-
 	return smContext
 }
 
 // *** add unit test ***//
 func GetSMContextByRef(ref string) *SMContext {
-	var smCtx *SMContext
-	if value, ok := smContextPool.Load(ref); ok {
-		smCtx = value.(*SMContext)
+	value, ok := smContextPool.Load(ref)
+	if !ok {
+		// The SBI Location uses the UUID, while the in-memory pool uses its URN.
+		if id, err := uuid.Parse(ref); err == nil && ref != id.URN() {
+			value, ok = smContextPool.Load(id.URN())
+		}
 	}
-	return smCtx
+	if !ok {
+		return nil
+	}
+	return value.(*SMContext)
 }
 
 func GetSMContextById(id string, pduSessID int32) *SMContext {

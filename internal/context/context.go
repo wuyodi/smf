@@ -177,10 +177,11 @@ func InitSmfContext(config *factory.Config) error {
 		smfContext.ListenAddr = pfcp.ListenAddr
 		smfContext.ExternalAddr = pfcp.ExternalAddr
 
-		if ip := net.ParseIP(pfcp.NodeID); ip == nil {
+		nodeID := pfcp.AssociationNodeID()
+		if ip := net.ParseIP(nodeID); ip == nil {
 			smfContext.CPNodeID = pfcptype.NodeID{
 				NodeIdType: pfcptype.NodeIdTypeFqdn,
-				FQDN:       pfcp.NodeID,
+				FQDN:       nodeID,
 			}
 		} else {
 			ipv4 := ip.To4()
@@ -252,7 +253,7 @@ func InitSmfContext(config *factory.Config) error {
 
 	smfContext.Locality = configuration.Locality
 
-	TeidGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
+	TeidGenerator = newRecoverableIDs(1, math.MaxUint32)
 
 	smfContext.Ues = InitSmfUeData()
 

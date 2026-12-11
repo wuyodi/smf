@@ -2,10 +2,12 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
 
+	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 
 	nasie "github.com/free5gc/nas/ie"
@@ -18,12 +20,18 @@ import (
 
 const pfcpPeerPort = 8805
 
+var errNoSharedAssociation = errors.New("UPF has no shared PFCP association")
+
 // ActivePFCPClient is the active node-level PFCP transport needed by the
 // association state machine. *pfcp.PfcpServer satisfies this interface without
 // making processor import internal/pfcp and creating an import cycle.
 type ActivePFCPClient interface {
 	SendAssociationSetupRequest(context.Context, *net.UDPAddr) (*message.AssociationSetupResponse, error)
 	SendHeartbeatRequest(context.Context, *net.UDPAddr) (*message.HeartbeatResponse, error)
+}
+
+type sharedAssociationPFCPClient interface {
+	UpdateSharedAssociation(context.Context, *net.UDPAddr) (*message.AssociationUpdateResponse, error)
 }
 
 func (p *Processor) SetActivePFCPClient(client ActivePFCPClient) {
@@ -65,14 +73,16 @@ func (p *Processor) ToBeAssociatedWithUPF(smfPfcpContext context.Context, upf *s
 			logger.MainLog.Errorf("PFCP Heartbeat error: %v", err)
 		}
 
-		// Heartbeat loss, a changed Recovery Time Stamp, or external
-		// association cancellation invalidates every PFCP session on this UPF.
-		p.releaseAllResourcesOfUPF(upf, upfStr)
 		if smfPfcpContext.Err() != nil {
+			// A departing SSET leader leaves sessions for its successor.
+			if !p.usesActiveSetLease() {
+				p.releaseAllResourcesOfUPF(upf, upfStr)
+			}
 			upf.CancelAssociation()
 			logger.MainLog.Infoln("Canceled SMF PFCP context")
 			return
 		}
+		p.releaseAllResourcesOfUPF(upf, upfStr)
 	}
 }
 
@@ -157,15 +167,34 @@ func (p *Processor) setupPfcpAssociation(
 		return fmt.Errorf("go-pfcp active client is not configured")
 	}
 
-	response, err := client.SendAssociationSetupRequest(ctx, &net.UDPAddr{
+	addr := &net.UDPAddr{
 		IP:   upf.NodeID.ResolveNodeIdToIp(),
 		Port: pfcpPeerPort,
-	})
+	}
+	var sset bool
+	if p.ProcessorSmf != nil && p.Config() != nil && p.Config().Configuration != nil {
+		config := p.Config().Configuration.PFCP
+		sset = config.UsesSSET()
+	}
+	if p.usesActiveSetLease() {
+		// A promoted member must distinguish an absent association from a
+		// timeout or rejection, which cannot safely trigger a new Setup.
+		if err := p.joinSharedAssociation(ctx, upf, addr, client); !errors.Is(err, errNoSharedAssociation) {
+			return err
+		}
+	}
+	response, err := client.SendAssociationSetupRequest(ctx, addr)
 	if err != nil {
 		return err
 	}
 	if response == nil || response.RecoveryTimeStamp == nil {
 		return fmt.Errorf("PFCP Association Setup Response from UPF%s is missing Recovery Time Stamp", upfStr)
+	}
+	if sset && (response.UPFunctionFeatures == nil || !response.UPFunctionFeatures.HasSSET()) {
+		return fmt.Errorf("UPF%s did not advertise SSET", upfStr)
+	}
+	if enterprise := p.takeoverEnterpriseID; enterprise != 0 && !hasTakeoverGeneration(response.IEs, enterprise, 0) {
+		return fmt.Errorf("UPF%s did not advertise PFCP takeover generation for enterprise %d", upfStr, enterprise)
 	}
 	recoveryTime, err := response.RecoveryTimeStamp.RecoveryTimeStamp()
 	if err != nil {
@@ -175,6 +204,48 @@ func (p *Processor) setupPfcpAssociation(
 
 	logger.MainLog.Infof("Received PFCP Association Setup Accepted Response from UPF%s", upfStr)
 	logger.MainLog.Infof("UPF(%s) setup association", upf.NodeID.ResolveNodeIdToIp().String())
+	return nil
+}
+
+func (p *Processor) joinSharedAssociation(
+	ctx context.Context, upf *smf_context.UPF, addr *net.UDPAddr, client ActivePFCPClient,
+) error {
+	shared, ok := client.(sharedAssociationPFCPClient)
+	if !ok {
+		return fmt.Errorf("shared association PFCP client is not configured")
+	}
+	response, err := shared.UpdateSharedAssociation(ctx, addr)
+	if err != nil {
+		if response != nil && response.Cause != nil {
+			if cause, decodeErr := response.Cause.Cause(); decodeErr == nil && cause == ie.CauseNoEstablishedPFCPAssociation {
+				return errNoSharedAssociation
+			}
+		}
+		return err
+	}
+	if response == nil {
+		return fmt.Errorf("missing shared PFCP association Update Response")
+	}
+	var features []byte
+	if response.UPFunctionFeatures != nil {
+		features, err = response.UPFunctionFeatures.UPFunctionFeatures()
+		if err != nil {
+			return fmt.Errorf("decode shared PFCP association features: %w", err)
+		}
+	}
+	heartbeat, err := client.SendHeartbeatRequest(ctx, addr)
+	if err != nil {
+		return err
+	}
+	if heartbeat == nil || heartbeat.RecoveryTimeStamp == nil {
+		return fmt.Errorf("shared PFCP association Heartbeat Response lacks Recovery Time Stamp")
+	}
+	recoveryTime, err := heartbeat.RecoveryTimeStamp.RecoveryTimeStamp()
+	if err != nil {
+		return err
+	}
+	upf.SetRecoveryTimeStamp(recoveryTime)
+	upf.SetUPFunctionFeatures(features)
 	return nil
 }
 
@@ -278,14 +349,19 @@ func cancelUPFAssociation(upf *smf_context.UPF) {
 
 func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string) {
 	logger.MainLog.Infof("Release all resources of UPF %s", upfStr)
-	invalidated := upf.InvalidatePFCPSessions()
-	if invalidated != 0 {
+	// Identifiers from the old association are invalid in this process even if
+	// the ownership store is unavailable. The reservation protects NF and
+	// persisted state below.
+	if invalidated := upf.InvalidatePFCPSessions(); invalidated != 0 {
 		logger.MainLog.Infof("Invalidated %d PFCP sessions for UPF%s", invalidated, upfStr)
 	}
-
 	upf.ProcEachSMContext(func(smContext *smf_context.SMContext) {
 		smContext.SMLock.Lock()
 		defer smContext.SMLock.Unlock()
+		if !p.allowSessionOperation(smContext) {
+			return
+		}
+		defer p.endSessionOperation(smContext)
 		switch smContext.State() {
 		case smf_context.Active, smf_context.ModificationPending, smf_context.PFCPModification:
 			needToSendNotify, removeContext := p.requestAMFToReleasePDUResources(smContext)

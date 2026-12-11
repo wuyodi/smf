@@ -140,10 +140,17 @@ func (s *nudmService) UeCmRegistration(smCtx *smf_context.SMContext) (
 	}
 }
 
-func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.ProblemDetails, error) {
-	smfContext := s.consumer.Context()
+func (s *nudmService) udmForSession(smCtx *smf_context.SMContext) *models.Nrf_NFDisc_NFProfile {
+	if smCtx.SelectedUDMProfile.NfInstanceId != "" {
+		return &smCtx.SelectedUDMProfile
+	}
+	return &s.consumer.Context().UDMProfile
+}
 
-	uecmUri := util.SearchNFServiceUri(&smfContext.UDMProfile, models.Nrf_NFMgmt_ServiceName_NUDM_UECM,
+func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.ProblemDetails, error) {
+	udm := s.udmForSession(smCtx)
+
+	uecmUri := util.SearchNFServiceUri(udm, models.Nrf_NFMgmt_ServiceName_NUDM_UECM,
 		models.Nrf_NFMgmt_NFServiceStatus_REGISTERED)
 	if uecmUri == "" {
 		return nil, errors.Errorf("SMF can not select an UDM by NRF: SearchNFServiceUri failed")

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"runtime/debug"
@@ -46,8 +47,12 @@ type SmfApp struct {
 	processor     *processor.Processor
 	wg            sync.WaitGroup
 
-	pfcpStart     func(*SmfApp) error
-	pfcpTerminate func()
+	pfcpStart           func(*SmfApp) error
+	pfcpTerminate       func()
+	closeSMContextStore func() error
+	setLease            *activeSetLease
+	n4Agent             *n4VIPAgent
+	endpointSlice       *activeEndpointSlice
 }
 
 func GetApp() SmfAppInterface {
@@ -104,7 +109,45 @@ func NewApp(
 		}
 	}
 
+	if uri := os.Getenv("SMF_CONTEXT_MONGODB_URI"); uri != "" {
+		database := os.Getenv("SMF_CONTEXT_MONGODB_DATABASE")
+		if database == "" {
+			database = "free5gc"
+		}
+		smf.closeSMContextStore, err = smf.processor.ConnectSMContextStore(ctx, uri, database)
+		if err != nil {
+			return nil, err
+		}
+	}
 	smf.ctx, smf.cancel = context.WithCancel(ctx)
+	if cfg.Configuration.PFCP != nil && cfg.Configuration.PFCP.SMFSetID != "" {
+		if err := smf.processor.EnableSMContextTakeover(smf.ctx, cfg.Configuration.PFCP.SMFSetID,
+			cfg.Configuration.PFCP.TakeoverEnterpriseID); err != nil {
+			smf.cancel()
+			if smf.closeSMContextStore != nil {
+				_ = smf.closeSMContextStore()
+			}
+			return nil, err
+		}
+	}
+
+	if pfcp := cfg.Configuration.PFCP; pfcp != nil && pfcp.ActiveSetLease {
+		smf.setLease, err = newActiveSetLease(pfcp)
+		if err == nil && len(smf.smfCtx.UserPlaneInformation.UPFs) == 0 {
+			err = fmt.Errorf("pfcp.activeSetLease requires a configured UPF")
+		}
+		if err == nil && pfcp.ActiveSetEndpointSlice != nil {
+			namespace, _ := smf.setLease.leaseMeta()
+			smf.endpointSlice, err = newActiveEndpointSlice(namespace, pfcp.ActiveSetEndpointSlice)
+		}
+		if err != nil {
+			smf.cancel()
+			if smf.closeSMContextStore != nil {
+				_ = smf.closeSMContextStore()
+			}
+			return nil, err
+		}
+	}
 
 	SMF = smf
 
@@ -193,6 +236,44 @@ func (a *SmfApp) SetReportCaller(reportCaller bool) {
 }
 
 func (a *SmfApp) Start() {
+	if a.closeSMContextStore != nil {
+		defer func() {
+			if err := a.closeSMContextStore(); err != nil {
+				logger.MainLog.Errorf("Close SM context store: %v", err)
+			}
+		}()
+	}
+	if a.setLease != nil {
+		pfcp := a.cfg.Configuration.PFCP
+		if !a.connectN4VIPAgent(pfcp.N4VIPAgent.Socket) {
+			return
+		}
+		defer func() { _ = a.n4Agent.close() }()
+		if err := a.setLease.run(a.ctx, func(leaderCtx context.Context) {
+			stop := context.AfterFunc(leaderCtx, a.cancel)
+			defer stop()
+			if !a.assignN4VIP() {
+				return
+			}
+			if !hasN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr) {
+				logger.MainLog.Errorf("N4 VIP %s is missing from %s after assignment", pfcp.ListenAddr, pfcp.SharedN4VIPInterface)
+				a.cancel()
+				return
+			}
+			go a.monitorN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr)
+			if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
+				logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
+			}
+			a.startActive()
+		}); err != nil {
+			logger.MainLog.Errorf("SMF Set leader election: %v", err)
+		}
+		return
+	}
+	a.startActive()
+}
+
+func (a *SmfApp) startActive() {
 	logger.InitLog.Infoln("Server started")
 
 	a.wg.Add(1)
@@ -208,11 +289,34 @@ func (a *SmfApp) Start() {
 		return
 	}
 
+	if a.setLease != nil && !a.waitForSetAssociation() {
+		a.WaitRoutineStopped()
+		return
+	}
+
+	if pfcp := a.cfg.Configuration.PFCP; a.setLease != nil && pfcp.EagerTakeoverEnabled() {
+		// Restoring sessions must not delay SBI startup or readiness; the
+		// lazy path stays the fallback for whatever this pass cannot restore.
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.processor.RunEagerTakeover(a.ctx, pfcp.EagerTakeoverConcurrency())
+		}()
+	}
+
+	a.wg.Add(1)
+	go func() { defer a.wg.Done(); a.processor.RunSMContextRetries(a.ctx) }()
+
 	if err := a.sbiServer.Run(context.Background(), &a.wg); err != nil {
 		logger.MainLog.Errorf("SBI server startup failed: %+v", err)
 		a.cancel()
 		a.WaitRoutineStopped()
 		return
+	}
+
+	if a.endpointSlice != nil {
+		a.wg.Add(1)
+		go func() { defer a.wg.Done(); a.endpointSlice.publish(a.ctx, a.SMFSetReady) }()
 	}
 
 	if a.cfg.AreMetricsEnabled() && a.metricsServer != nil {
@@ -247,8 +351,21 @@ func (a *SmfApp) terminateProcedure() {
 
 	// no heartbeat PATCH or re-registration PUT may land after the deregistration
 	a.Consumer().WaitHeartbeatStopped()
+	a.deregisterNFInstance()
 
-	// deregister with NRF
+	a.sbiServer.Stop()
+	logger.MainLog.Infof("SMF SBI Server terminated")
+	if a.metricsServer != nil {
+		a.metricsServer.Stop()
+		logger.MainLog.Infof("SMF Metrics Server terminated")
+	}
+}
+
+func (a *SmfApp) deregisterNFInstance() {
+	// The next leader registers under the same ID. Let the NRF expire an abandoned profile.
+	if a.cfg.Configuration.SharedNfInstanceId != "" {
+		return
+	}
 	err := a.Consumer().SendDeregisterNFInstance()
 	if err != nil {
 		switch apiErr := err.(type) {
@@ -267,12 +384,6 @@ func (a *SmfApp) terminateProcedure() {
 		logger.MainLog.Infof("Deregister from NRF successfully")
 	}
 
-	a.sbiServer.Stop()
-	logger.MainLog.Infof("SMF SBI Server terminated")
-	if a.metricsServer != nil {
-		a.metricsServer.Stop()
-		logger.MainLog.Infof("SMF Metrics Server terminated")
-	}
 }
 
 func (a *SmfApp) WaitRoutineStopped() {

@@ -10,7 +10,11 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
+	"github.com/free5gc/smf/pkg/factory"
 )
+
+// TS 29.244 Table 8.2.58-1 assigns SSET to bit 4.
+const cpFeatureSSET = 1 << 3
 
 // AssociationStateManager isolates PFCP protocol handling from SMF context.
 // The runtime adapter will look up configured UPFs, update association state,
@@ -39,9 +43,9 @@ func (s *PfcpServer) handleAssociationSetupRequest(
 ) (*message.AssociationSetupResponse, func()) {
 	responseIEs := []*ie.IE{
 		ie.NewCause(ie.CauseMandatoryIEMissing),
-		ie.NewCPFunctionFeatures(0),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
 	}
+	responseIEs = append(responseIEs, s.associationSetIEs()...)
 	if localNodeID := s.localNodeIDIE(); localNodeID != nil {
 		responseIEs = append([]*ie.IE{localNodeID}, responseIEs...)
 	}
@@ -219,12 +223,17 @@ func (s *PfcpServer) SendAssociationSetupRequest(
 	if err := validateAssociationDestination(s, addr); err != nil {
 		return nil, err
 	}
-	request := message.NewAssociationSetupRequest(
-		0, // TxTransaction assigns the final 24-bit sequence number.
+	config := s.associationConfig()
+	ies := []*ie.IE{
 		s.localNodeIDIE(),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
-		ie.NewCPFunctionFeatures(0),
-	)
+	}
+	ies = append(ies, s.associationSetIEs()...)
+	if config.UsesSSET() {
+		// TS 29.244 6.2.6.2.2: a repeated Setup would otherwise remove the existing sessions.
+		ies = append(ies, ie.New(ie.PFCPSessionRetentionInformation, nil))
+	}
+	request := message.NewAssociationSetupRequest(0, ies...) // TxTransaction assigns the sequence.
 	received, err := s.sendRequest(ctx, request, addr)
 	if err != nil {
 		return nil, fmt.Errorf("PFCP Association Setup Request to %v: %w", addr, err)
@@ -244,6 +253,34 @@ func (s *PfcpServer) SendAssociationSetupRequest(
 	}
 	if err = requireAcceptedCause(response.Cause); err != nil {
 		return nil, fmt.Errorf("PFCP Association Setup Response from %v: %w", addr, err)
+	}
+	return response, nil
+}
+
+// UpdateSharedAssociation confirms an existing SSET association from another
+// member without replacing it. TS 29.244 5.22.2 (3) allows members to update it.
+func (s *PfcpServer) UpdateSharedAssociation(
+	ctx context.Context, addr *net.UDPAddr,
+) (*message.AssociationUpdateResponse, error) {
+	if err := validateAssociationDestination(s, addr); err != nil {
+		return nil, err
+	}
+	if !s.associationConfig().UsesSSET() {
+		return nil, fmt.Errorf("shared association update requires SSET")
+	}
+	received, err := s.sendRequest(ctx, message.NewAssociationUpdateRequest(0, s.localNodeIDIE()), addr)
+	if err != nil {
+		return nil, fmt.Errorf("update shared PFCP association to %v: %w", addr, err)
+	}
+	response, ok := received.(*message.AssociationUpdateResponse)
+	if !ok || response.NodeID == nil || response.Cause == nil {
+		return nil, fmt.Errorf("invalid shared PFCP association response from %v", addr)
+	}
+	if _, err = nodeIDFromIE(response.NodeID); err != nil {
+		return nil, err
+	}
+	if err = requireAcceptedCause(response.Cause); err != nil {
+		return response, err
 	}
 	return response, nil
 }
@@ -286,11 +323,18 @@ func validateAssociationDestination(s *PfcpServer, addr *net.UDPAddr) error {
 	return nil
 }
 
+func (s *PfcpServer) associationConfig() *factory.PFCP {
+	if s != nil && s.smfIface != nil && s.Config() != nil &&
+		s.Config().Configuration != nil {
+		return s.Config().Configuration.PFCP
+	}
+	return nil
+}
+
 func (s *PfcpServer) localNodeIDIE() *ie.IE {
 	nodeID := ""
-	if s != nil && s.smfIface != nil && s.Config() != nil &&
-		s.Config().Configuration != nil && s.Config().Configuration.PFCP != nil {
-		nodeID = s.Config().Configuration.PFCP.NodeID
+	if config := s.associationConfig(); config != nil {
+		nodeID = config.AssociationNodeID()
 	}
 	if nodeID == "" && s != nil {
 		nodeID = s.addr
@@ -299,6 +343,13 @@ func (s *PfcpServer) localNodeIDIE() *ie.IE {
 		return nil
 	}
 	return ie.NewNodeIDHeuristic(nodeID)
+}
+
+func (s *PfcpServer) associationSetIEs() []*ie.IE {
+	if s.associationConfig().UsesSSET() {
+		return []*ie.IE{ie.NewCPFunctionFeatures(cpFeatureSSET)}
+	}
+	return []*ie.IE{ie.NewCPFunctionFeatures(0)}
 }
 
 func nodeIDFromIE(nodeIDIE *ie.IE) (pfcptype.NodeID, error) {

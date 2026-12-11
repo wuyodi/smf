@@ -54,6 +54,7 @@ type URR struct {
 	MeasurementInformation pfcptype.MeasurementInformation
 	VolumeThreshold        uint64
 	VolumeQuota            uint64
+	recovered              bool
 }
 
 type UrrEntry struct {

@@ -1,7 +1,9 @@
 package processor
 
 import (
+	"errors"
 	"fmt"
+	"net"
 
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -18,62 +20,112 @@ import (
 func (p *Processor) HandleSessionReportRequest(
 	request *message.SessionReportRequest,
 ) (cause uint8, remoteSEID uint64) {
+	cause, remoteSEID, _ = p.HandleSessionReportRequestWithIEs(request, nil)
+	return cause, remoteSEID
+}
+
+// HandleSessionReportRequestWithIEs also returns the relocation IEs for a
+// Session Report that was sent to an alternate SMF.
+func (p *Processor) HandleSessionReportRequestWithIEs(
+	request *message.SessionReportRequest, remote *net.UDPAddr,
+) (uint8, uint64, []*ie.IE) {
+	if request != nil && request.SEID() == 0 && p.takeoverSet != "" {
+		return p.handleReroutedSessionReport(request, remote)
+	}
+	return p.handleLocalSessionReport(request, remote)
+}
+
+func (p *Processor) handleLocalSessionReport(
+	request *message.SessionReportRequest, remote *net.UDPAddr,
+) (uint8, uint64, []*ie.IE) {
 	if request == nil {
-		return ie.CauseMandatoryIEMissing, 0
+		return ie.CauseMandatoryIEMissing, 0, []*ie.IE{ie.NewOffendingIE(ie.ReportType)}
 	}
 
 	localSEID := request.SEID()
 	smContext := smf_context.GetSMContextBySEID(localSEID)
 	if smContext == nil {
+		if value, pending := p.pendingTakeoverReports.Load(localSEID); pending {
+			peer := value.(takeoverReportPeer)
+			if remote != nil && peer.IP.Equal(remote.IP) {
+				// The UPF may already have applied the transfer before its response
+				// arrives. A context-not-found response could remove that session.
+				return ie.CauseSystemFailure, peer.RemoteSEID, nil
+			}
+		}
+		smContext = smf_context.GetSMContextBySEID(localSEID)
+	}
+	if smContext == nil {
+		if p.usesSharedN4VIP() {
+			return p.handleReportAtSharedVIP(request, remote)
+		}
+		// TS 29.244 5.8.3: a report from a UPF without an established PFCP
+		// association is rejected with "No established PFCP Association".
+		// Another source keeps "Session context not found": it may be an
+		// associated UPF's F-SEID address (TS 29.244 5.8.1).
+		// TS 29.244 7.2.2.4.2: an unknown session gets a zero header SEID
+		// with the Session context not found cause.
 		logger.PfcpLog.Errorf("PFCP Session SEID[%d] not found", localSEID)
-		return ie.CauseSessionContextNotFound, 0
+		return ie.CauseSessionContextNotFound, 0, nil
 	}
 
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+	return p.processSessionReportLocked(smContext, request, localSEID, remote)
+}
 
+func (p *Processor) processSessionReportLocked(
+	smContext *smf_context.SMContext, request *message.SessionReportRequest, localSEID uint64, remote *net.UDPAddr,
+) (uint8, uint64, []*ie.IE) {
 	upfNodeID := smContext.GetNodeIDByLocalSEID(localSEID)
 	upfAddress := upfNodeID.ResolveNodeIdToIp()
 	if upfAddress.IsUnspecified() {
 		logger.PfcpLog.Errorf("no PFCP session found with local SEID %d", localSEID)
-		return ie.CauseNoEstablishedPFCPAssociation, 0
+		return ie.CauseNoEstablishedPFCPAssociation, 0, nil
 	}
 
 	pfcpContext := smContext.PFCPContext[upfAddress.String()]
 	if pfcpContext == nil {
 		logger.PfcpLog.Errorf("PFCP context for Node ID %s and local SEID %d not found", upfNodeID.String(), localSEID)
-		return ie.CauseNoEstablishedPFCPAssociation, 0
+		return ie.CauseNoEstablishedPFCPAssociation, 0, nil
 	}
-	remoteSEID = pfcpContext.RemoteSEID
+	remoteSEID := pfcpContext.RemoteSEID
+	if err := p.beginSessionOperation(smContext); err != nil {
+		if errors.Is(err, ErrSMContextOwnershipLost) {
+			if p.takeoverSet != "" && remote != nil && upfAddress.Equal(remote.IP) && remoteSEID != 0 {
+				return ie.CauseRequestRejected, remoteSEID, nil
+			}
+			return ie.CauseSessionContextNotFound, 0, nil
+		}
+		smContext.Log.Warnf("Reserve PFCP report operation: %v", err)
+		return ie.CauseSystemFailure, remoteSEID, nil
+	}
+	defer p.endSessionOperation(smContext)
 
-	if request.ReportType == nil {
-		logger.PfcpLog.Error("PFCP Session Report Request is missing Report Type")
-		return ie.CauseMandatoryIEMissing, remoteSEID
+	if cause, ies := validateSessionReportIEs(request); cause != ie.CauseRequestAccepted {
+		return cause, remoteSEID, ies
 	}
-	if _, err := request.ReportType.ReportType(); err != nil {
-		logger.PfcpLog.Errorf("decode PFCP Session Report Request Report Type: %v", err)
-		return ie.CauseMandatoryIEIncorrect, remoteSEID
+	var upf *smf_context.UPF
+	if selected := smContext.SelectedUPF; selected != nil && selected.UPF != nil &&
+		upfAddress.Equal(selected.UPF.NodeID.ResolveNodeIdToIp()) {
+		upf = selected.UPF
+	} else {
+		upf = smf_context.RetrieveUPFNodeByNodeID(upfNodeID)
 	}
-
-	upf := smf_context.RetrieveUPFNodeByNodeID(upfNodeID)
 	if upf == nil {
 		logger.PfcpLog.Errorf("UPF[%s] not found", upfAddress)
-		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID
+		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID, nil
 	}
 	if err := upf.IsAssociated(); err != nil {
 		logger.PfcpLog.Warnf("PFCP Session Report Request rejected: %v", err)
-		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID
+		return ie.CauseNoEstablishedPFCPAssociation, remoteSEID, nil
 	}
 
 	if request.ReportType.HasDLDR() && smContext.UpCnxState == models.Smf_PDUSess_UpCnxState_DEACTIVATED {
-		if request.DownlinkDataReport == nil {
-			logger.PfcpLog.Error("PFCP Session Report Request has DLDR but no Downlink Data Report")
-			return ie.CauseMandatoryIEMissing, remoteSEID
-		}
 		children, err := request.DownlinkDataReport.DownlinkDataReport()
 		if err != nil {
 			logger.PfcpLog.Errorf("decode PFCP Downlink Data Report: %v", err)
-			return ie.CauseMandatoryIEIncorrect, remoteSEID
+			return ie.CauseMandatoryIEIncorrect, remoteSEID, []*ie.IE{ie.NewOffendingIE(ie.DownlinkDataReport)}
 		}
 		for _, child := range children {
 			if child != nil && child.Type == ie.DownlinkDataServiceInformation {
@@ -83,23 +135,35 @@ func (p *Processor) HandleSessionReportRequest(
 		}
 		if err = p.notifyAMFOfDownlinkData(smContext); err != nil {
 			logger.PfcpLog.Errorf("notify AMF for PFCP Downlink Data Report: %v", err)
-			return ie.CauseSystemFailure, remoteSEID
+			return ie.CauseSystemFailure, remoteSEID, nil
 		}
 	}
 
 	if request.ReportType.HasUSAR() {
-		if len(request.UsageReport) == 0 {
-			logger.PfcpLog.Error("PFCP Session Report Request has USAR but no Usage Report")
-			return ie.CauseMandatoryIEMissing, remoteSEID
-		}
 		if err := smContext.HandleReportsAtomically(request.UsageReport, upfNodeID, ""); err != nil {
 			logger.PfcpLog.Errorf("decode PFCP Session Report Usage Report: %v", err)
-			return ie.CauseMandatoryIEIncorrect, remoteSEID
+			return ie.CauseMandatoryIEIncorrect, remoteSEID, []*ie.IE{ie.NewOffendingIE(ie.UsageReportWithinSessionReportRequest)}
 		}
 		p.ReportUsageAndUpdateQuota(smContext)
 	}
 
-	return ie.CauseRequestAccepted, remoteSEID
+	return ie.CauseRequestAccepted, remoteSEID, nil
+}
+
+func validateSessionReportIEs(request *message.SessionReportRequest) (uint8, []*ie.IE) {
+	if request.ReportType == nil {
+		return ie.CauseMandatoryIEMissing, []*ie.IE{ie.NewOffendingIE(ie.ReportType)}
+	}
+	if _, err := request.ReportType.ReportType(); err != nil {
+		return ie.CauseMandatoryIEIncorrect, []*ie.IE{ie.NewOffendingIE(ie.ReportType)}
+	}
+	if request.ReportType.HasDLDR() && request.DownlinkDataReport == nil {
+		return ie.CauseConditionalIEMissing, []*ie.IE{ie.NewOffendingIE(ie.DownlinkDataReport)}
+	}
+	if request.ReportType.HasUSAR() && len(request.UsageReport) == 0 {
+		return ie.CauseConditionalIEMissing, []*ie.IE{ie.NewOffendingIE(ie.UsageReportWithinSessionReportRequest)}
+	}
+	return ie.CauseRequestAccepted, nil
 }
 
 func (p *Processor) notifyAMFOfDownlinkData(smContext *smf_context.SMContext) error {

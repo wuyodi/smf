@@ -25,10 +25,11 @@ type FSEID struct {
 }
 
 type PFCPSessionContext struct {
-	PDRs       map[uint16]*PDR
-	NodeID     pfcptype.NodeID
-	LocalSEID  uint64
-	RemoteSEID uint64
+	PDRs            map[uint16]*PDR
+	NodeID          pfcptype.NodeID
+	LocalSEID       uint64
+	RemoteSEID      uint64
+	PreviousCPFSEID *FSEID
 }
 
 func (pfcpSessionContext *PFCPSessionContext) String() string {
