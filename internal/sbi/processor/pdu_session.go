@@ -25,6 +25,7 @@ import (
 	smf_errors "github.com/free5gc/smf/pkg/errors"
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
+	"github.com/free5gc/util/serviceuri"
 )
 
 // relatedBytes extracts the binary content of a multipart RelatedContent part,
@@ -235,11 +236,14 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		smContext.Log.Traceln("Send NF Discovery Serving AMF successfully")
 	}
 
-	for _, service := range smContext.AMFProfile.NfServices {
-		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NAMF_COMM {
-			smContext.CommunicationClientApiPrefix = service.ApiPrefix
-		}
+	amfURI, err := serviceuri.ResolveNFServiceURI(
+		&smContext.AMFProfile, models.Nrf_NFMgmt_ServiceName_NAMF_COMM,
+		serviceuri.Options{AllowLegacyAbsoluteAPIPrefix: true},
+	)
+	if err != nil {
+		smContext.Log.Warnf("Resolve AMF Communication API root: %v", err)
 	}
+	smContext.CommunicationClientApiPrefix = amfURI
 
 	if err := smContext.AllocUeIP(); err != nil {
 		smContext.SetState(smf_context.InActive)
