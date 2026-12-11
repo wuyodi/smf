@@ -73,6 +73,26 @@ func newRouter(s *Server) *gin.Engine {
 	router := logger_util.NewGinWithLogrus(logger.GinLog)
 
 	router.Use(metrics.InboundMetrics())
+	if role, ok := s.ServerSmf.(interface {
+		SMFSetActive() bool
+		SMFSetReady() bool
+	}); ok {
+		router.GET("/readyz", func(c *gin.Context) {
+			if !role.SMFSetReady() {
+				c.Status(http.StatusServiceUnavailable)
+				return
+			}
+			c.Status(http.StatusOK)
+		})
+		router.Use(func(c *gin.Context) {
+			if !role.SMFSetActive() {
+				c.Header("Retry-After", "1")
+				c.AbortWithStatus(http.StatusServiceUnavailable)
+				return
+			}
+			c.Next()
+		})
+	}
 	smfCallbackGroup := router.Group(factory.SmfCallbackUriPrefix)
 	smfCallbackRoutes := s.getCallbackRoutes()
 	smfCallbackAuthCheck := util_oauth.NewRouterAuthorizationCheck(models.Nrf_NFMgmt_ServiceName("nsmf-callback"))

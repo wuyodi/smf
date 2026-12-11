@@ -7,6 +7,7 @@ package factory
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -94,6 +95,7 @@ type Configuration struct {
 	IdleTimeout          *time.Duration       `yaml:"idleTimeout,omitempty" valid:"optional"`
 	SmfName              string               `yaml:"smfName" valid:"type(string),required"`
 	NfInstanceId         string               `yaml:"nfInstanceId,omitempty" valid:"optional,uuidv4"`
+	SharedNfInstanceId   string               `yaml:"sharedNfInstanceId,omitempty" valid:"optional,uuidv4"`
 	Sbi                  *Sbi                 `yaml:"sbi" valid:"required"`
 	Metrics              *Metrics             `yaml:"metrics,omitempty" valid:"optional"`
 	PFCP                 *PFCP                `yaml:"pfcp" valid:"required"`
@@ -122,6 +124,14 @@ type Logger struct {
 }
 
 func (c *Configuration) validate() (bool, error) {
+	if c.SharedNfInstanceId != "" {
+		if c.PFCP == nil || !c.PFCP.ActiveSetLease {
+			return false, fmt.Errorf("sharedNfInstanceId requires pfcp.activeSetLease")
+		}
+		if err := uuid.Validate(c.SharedNfInstanceId); err != nil {
+			return false, fmt.Errorf("invalid sharedNfInstanceId: %w", err)
+		}
+	}
 	if c.NfInstanceId == "" {
 		c.NfInstanceId = uuid.New().String()
 	}
@@ -297,6 +307,10 @@ func (c *Config) GetNfInstanceId() string {
 	c.RLock()
 	defer c.RUnlock()
 
+	if c.Configuration.SharedNfInstanceId != "" {
+		return c.Configuration.SharedNfInstanceId
+	}
+
 	var nfInstanceId string
 
 	logger.CfgLog.Debugf("Fetching nfInstanceId from env var \"%s\"", SmfDefaultNfInstanceIdEnvVar)
@@ -353,15 +367,78 @@ func (t *Tls) validate() (bool, error) {
 }
 
 type PFCP struct {
-	ListenAddr                    string `yaml:"listenAddr,omitempty" valid:"host,required"`
-	ExternalAddr                  string `yaml:"externalAddr,omitempty" valid:"host,required"`
-	NodeID                        string `yaml:"nodeID,omitempty" valid:"host,required"`
+	ListenAddr   string `yaml:"listenAddr,omitempty" valid:"host,required"`
+	ExternalAddr string `yaml:"externalAddr,omitempty" valid:"host,required"`
+	NodeID       string `yaml:"nodeID,omitempty" valid:"host,required"`
+	// SMFSetID enables N4 takeover between members using a shared context store.
+	SMFSetID string `yaml:"smfSetId,omitempty" valid:"optional"`
+	// An omitted association mode preserves the existing MPAS behavior.
+	AssociationMode   string           `yaml:"associationMode,omitempty"`
+	SSETStandby       bool             `yaml:"ssetStandby,omitempty"`
+	SSETPeerAddresses []string         `yaml:"ssetPeerAddresses,omitempty"`
+	ActiveSetLease    bool             `yaml:"activeSetLease,omitempty"`
+	ActiveSetTimers   *ActiveSetTimers `yaml:"activeSetTimers,omitempty" valid:"-"`
+	// EagerTakeover restores the previous active SMF's sessions right after promotion.
+	EagerTakeover *EagerTakeover `yaml:"eagerTakeover,omitempty" valid:"-"`
+	// SharedN4VIPInterface is the interface where the VIP owner installs ListenAddr.
+	SharedN4VIPInterface string `yaml:"sharedN4VIPInterface,omitempty"`
+	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
+	TakeoverEnterpriseID          uint16 `yaml:"takeoverEnterpriseId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
 	AssociationReleaseWorkerCount uint16 `yaml:"associationReleaseWorkerCount,omitempty" valid:"optional"`
 	// interval at which PFCP Association Setup error messages are output.
 	AssocFailAlertInterval time.Duration `yaml:"assocFailAlertInterval,omitempty" valid:"type(time.Duration),optional"`
 	AssocFailRetryInterval time.Duration `yaml:"assocFailRetryInterval,omitempty" valid:"type(time.Duration),optional"`
 	HeartbeatInterval      time.Duration `yaml:"heartbeatInterval,omitempty" valid:"type(time.Duration),optional"`
+}
+
+type ActiveSetTimers struct {
+	LeaseDuration time.Duration `yaml:"leaseDuration"`
+	RenewDeadline time.Duration `yaml:"renewDeadline"`
+	RetryPeriod   time.Duration `yaml:"retryPeriod"`
+}
+
+// EagerTakeover opts in to bulk SM context takeover after SMF Set promotion.
+type EagerTakeover struct {
+	Enabled bool `yaml:"enabled"`
+	// Concurrency bounds simultaneous takeovers; zero selects the default.
+	Concurrency int `yaml:"concurrency,omitempty"`
+}
+
+const (
+	EagerTakeoverDefaultConcurrency = 16
+	EagerTakeoverMaxConcurrency     = 256
+)
+
+// EagerTakeoverEnabled reports whether the promoted SMF restores sessions in bulk.
+func (p *PFCP) EagerTakeoverEnabled() bool {
+	return p != nil && p.EagerTakeover != nil && p.EagerTakeover.Enabled
+}
+
+// EagerTakeoverConcurrency returns the configured worker count or the default.
+func (p *PFCP) EagerTakeoverConcurrency() int {
+	if p == nil || p.EagerTakeover == nil || p.EagerTakeover.Concurrency == 0 {
+		return EagerTakeoverDefaultConcurrency
+	}
+	return p.EagerTakeover.Concurrency
+}
+
+func (p *PFCP) SetLeaseTimers() ActiveSetTimers {
+	if p.ActiveSetTimers != nil {
+		return *p.ActiveSetTimers
+	}
+	return ActiveSetTimers{LeaseDuration: 15 * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}
+}
+
+func (p *PFCP) UsesSSET() bool {
+	return p != nil && p.AssociationMode == "sset"
+}
+
+func (p *PFCP) AssociationNodeID() string {
+	if p.UsesSSET() {
+		return strings.ToLower(p.SMFSetID)
+	}
+	return p.NodeID
 }
 
 const (
@@ -407,6 +484,62 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.ActiveSetTimers != nil {
+		timers := p.SetLeaseTimers()
+		if !p.ActiveSetLease || timers.LeaseDuration < time.Second || timers.LeaseDuration%time.Second != 0 ||
+			timers.LeaseDuration > (1<<31-1)*time.Second || timers.LeaseDuration <= timers.RenewDeadline ||
+			timers.RetryPeriod <= 0 || float64(timers.RenewDeadline) <= 1.2*float64(timers.RetryPeriod) {
+			return false, fmt.Errorf("pfcp.activeSetTimers requires activeSetLease, a whole-second leaseDuration greater than renewDeadline, and renewDeadline greater than 1.2 times a positive retryPeriod")
+		}
+	}
+	if e := p.EagerTakeover; e != nil {
+		if e.Concurrency < 0 || e.Concurrency > EagerTakeoverMaxConcurrency {
+			return false, fmt.Errorf("pfcp.eagerTakeover.concurrency must be between 1 and %d when set",
+				EagerTakeoverMaxConcurrency)
+		}
+		if e.Enabled && (!p.ActiveSetLease || p.SMFSetID == "") {
+			return false, fmt.Errorf("pfcp.eagerTakeover requires activeSetLease and pfcp.smfSetId")
+		}
+	}
+	if p.SharedN4VIPInterface != "" {
+		if !p.ActiveSetLease || len(p.SSETPeerAddresses) != 0 {
+			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires activeSetLease without alternative SMF addresses")
+		}
+		ip := net.ParseIP(p.ListenAddr)
+		if ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
+			!ip.Equal(net.ParseIP(p.ExternalAddr)) {
+			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires the same IPv4 VIP in listenAddr and externalAddr")
+		}
+	}
+	if p.ActiveSetLease && (!p.UsesSSET() || p.SSETStandby) {
+		return false, fmt.Errorf("pfcp.activeSetLease requires associationMode: sset with no static ssetStandby role")
+	}
+	switch p.AssociationMode {
+	case "", "mpas":
+		if p.SSETStandby || len(p.SSETPeerAddresses) != 0 {
+			return false, fmt.Errorf("pfcp.ssetStandby and pfcp.ssetPeerAddresses require associationMode: sset")
+		}
+	case "sset":
+		if p.SMFSetID == "" {
+			return false, fmt.Errorf("pfcp.associationMode: sset requires pfcp.smfSetId")
+		}
+		for _, address := range p.SSETPeerAddresses {
+			ip := net.ParseIP(address)
+			if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+				return false, fmt.Errorf("invalid pfcp.ssetPeerAddresses IP address %q", address)
+			}
+		}
+	default:
+		return false, fmt.Errorf("pfcp.associationMode must be mpas or sset")
+	}
+	if p.TakeoverEnterpriseID == 10415 || (p.TakeoverEnterpriseID != 0 && p.SMFSetID == "") {
+		return false, fmt.Errorf("pfcp.takeoverEnterpriseId requires a non-3GPP enterprise ID and pfcp.smfSetId")
+	}
+	if p.SMFSetID != "" && (!govalidator.IsDNSName(p.SMFSetID) ||
+		!strings.Contains(p.SMFSetID, ".") || strings.HasSuffix(p.SMFSetID, ".") ||
+		net.ParseIP(p.SMFSetID) != nil || len(p.SMFSetID) > 253) {
+		return false, fmt.Errorf("pfcp.smfSetId must be an SMF Set FQDN")
+	}
 	if p.DispatchWorkerCount > PfcpMaximumDispatchWorkers {
 		return false, fmt.Errorf("pfcp.dispatchWorkerCount must be between 1 and %d when set",
 			PfcpMaximumDispatchWorkers)

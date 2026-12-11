@@ -191,6 +191,7 @@ func (p *Processor) establishPfcpSession(
 		return
 	}
 
+	request.IEs = append(request.IEs, p.sessionGenerationIEs(smContext)...)
 	client, ok := p.getActivePFCPClient().(SessionEstablishmentPFCPClient)
 	if !ok {
 		fail(fmt.Errorf("go-pfcp Session Establishment client is not configured"))
@@ -356,7 +357,7 @@ func (p *Processor) rollbackEstablishedPfcpSessions(
 			resultCh <- rollbackResult{
 				target: target,
 				err: p.deleteEstablishedPfcpSession(
-					target.upf, target.sessionContext.LocalSEID, target.remoteSEID,
+					target.upf, smContext, target.sessionContext.LocalSEID, target.remoteSEID,
 				),
 			}
 		}()
@@ -378,6 +379,7 @@ func (p *Processor) rollbackEstablishedPfcpSessions(
 
 func (p *Processor) deleteEstablishedPfcpSession(
 	upf *smf_context.UPF,
+	smContext *smf_context.SMContext,
 	localSEID uint64,
 	remoteSEID uint64,
 ) error {
@@ -385,30 +387,8 @@ func (p *Processor) deleteEstablishedPfcpSession(
 	if err != nil {
 		return err
 	}
-	client, ok := p.getActivePFCPClient().(SessionDeletionPFCPClient)
-	if !ok {
-		return fmt.Errorf("go-pfcp Session Deletion client is not configured")
-	}
-	request := goPfcpMessage.NewSessionDeletionRequest(0, 0, remoteSEID, 0, 0)
-	response, err := client.SendSessionDeletionRequest(
-		associationContext, request,
-		&net.UDPAddr{IP: upf.NodeID.ResolveNodeIdToIp(), Port: pfcpPeerPort},
-		localSEID,
-	)
-	if err != nil {
-		return err
-	}
-	if response == nil || response.Cause == nil {
-		return fmt.Errorf("PFCP Session Deletion Response is missing Cause")
-	}
-	cause, err := response.Cause.Cause()
-	if err != nil {
-		return fmt.Errorf("decode PFCP Session Deletion Cause: %w", err)
-	}
-	if cause != ie.CauseRequestAccepted {
-		return fmt.Errorf("PFCP Session Deletion rejected with Cause %d", cause)
-	}
-	return nil
+	_, err = p.requestSessionDeletion(associationContext, upf, smContext, localSEID, remoteSEID)
+	return err
 }
 
 func (p *Processor) sendSessionModificationRequest(
@@ -437,6 +417,7 @@ func (p *Processor) sendSessionModificationRequest(
 	if err != nil {
 		return nil, fmt.Errorf("build PFCP Session Modification Request: %w", err)
 	}
+	request.IEs = append(request.IEs, p.sessionGenerationIEs(smContext)...)
 	client, ok := p.getActivePFCPClient().(SessionModificationPFCPClient)
 	if !ok {
 		return nil, fmt.Errorf("go-pfcp Session Modification client is not configured")
@@ -785,20 +766,7 @@ func (p *Processor) deletePfcpSession(
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseSuccess}
 		return
 	}
-	client, ok := p.getActivePFCPClient().(SessionDeletionPFCPClient)
-	if !ok {
-		resCh <- SendPfcpResult{
-			Status: smf_context.SessionReleaseFailed,
-			Err:    fmt.Errorf("go-pfcp Session Deletion client is not configured"),
-		}
-		return
-	}
-	request := goPfcpMessage.NewSessionDeletionRequest(0, 0, sessionContext.RemoteSEID, 0, 0)
-	response, err := client.SendSessionDeletionRequest(
-		associationContext, request,
-		&net.UDPAddr{IP: nodeIP, Port: pfcpPeerPort},
-		sessionContext.LocalSEID,
-	)
+	response, err := p.requestSessionDeletion(associationContext, upf, smContext, sessionContext.LocalSEID, sessionContext.RemoteSEID)
 	if err != nil {
 		resCh <- SendPfcpResult{Status: smf_context.SessionReleaseFailed, Err: err}
 		return

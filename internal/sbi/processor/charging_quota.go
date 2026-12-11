@@ -72,6 +72,10 @@ func (p *Processor) updateGrantedQuota(
 								func(expireTimes int32) {
 									smContext.SMLock.Lock()
 									defer smContext.SMLock.Unlock()
+									if !p.allowSessionOperation(smContext) {
+										return
+									}
+									defer p.endSessionOperation(smContext)
 									entry := smContext.UrrTable[ui.UPFID][urr.URRID]
 									if entry == nil || entry.RefCount == 0 || entry.State == smf_context.RULE_REMOVE {
 										return
@@ -102,6 +106,10 @@ func (p *Processor) updateGrantedQuota(
 								func(expireTimes int32) {
 									smContext.SMLock.Lock()
 									defer smContext.SMLock.Unlock()
+									if !p.allowSessionOperation(smContext) {
+										return
+									}
+									defer p.endSessionOperation(smContext)
 									entry := smContext.UrrTable[ui.UPFID][urr.URRID]
 									if entry == nil || entry.RefCount == 0 || entry.State == smf_context.RULE_REMOVE {
 										return
@@ -126,6 +134,10 @@ func (p *Processor) updateGrantedQuota(
 							func(expireTimes int32) {
 								smContext.SMLock.Lock()
 								defer smContext.SMLock.Unlock()
+								if !p.allowSessionOperation(smContext) {
+									return
+								}
+								defer p.endSessionOperation(smContext)
 								entry := smContext.UrrTable[ui.UPFID][urr.URRID]
 								if entry == nil || entry.RefCount == 0 || entry.State == smf_context.RULE_REMOVE {
 									return

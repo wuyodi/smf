@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"errors"
+	"fmt"
 	smf_context "github.com/free5gc/smf/internal/context"
 )
 
@@ -48,17 +50,13 @@ func (p *Processor) RemoveSMContextFromAllNF(smContext *smf_context.SMContext, s
 	go p.sendSMContextStatusNotificationAndRemoveSMContext(smContext, sendNotification)
 }
 
-func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(
-	smContext *smf_context.SMContext, sendNotification bool,
-) {
+func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(smContext *smf_context.SMContext, sendNotification bool) {
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
-
-	if sendNotification && len(smContext.SmStatusNotifyUri) != 0 {
-		p.SendReleaseNotification(smContext)
+	if err := p.cleanupPersistedSMContext(smContext, sendNotification); err != nil {
+		smContext.Log.Warnf("Retry SM context cleanup: %v", err)
+		p.cleanupRetries.LoadOrStore(smContext, sendNotification)
 	}
-
-	smf_context.RemoveSMContext(smContext.Ref)
 }
 
 func (p *Processor) SendReleaseNotification(smContext *smf_context.SMContext) {
@@ -75,4 +73,52 @@ func (p *Processor) SendReleaseNotification(smContext *smf_context.SMContext) {
 	} else {
 		smContext.Log.Traceln("Send SMContext Status Notification successfully")
 	}
+}
+
+// cleanupPersistedSMContext runs under SMLock and keeps the fence until notification completes.
+func (p *Processor) cleanupPersistedSMContext(sm *smf_context.SMContext, notify bool) error {
+	if smf_context.GetSMContextByRef(sm.Ref) != sm {
+		p.cleanupRetries.Delete(sm)
+		return nil
+	}
+	if err := p.beginSessionCleanup(sm); err != nil {
+		if errors.Is(err, ErrSMContextOwnershipLost) {
+			p.cleanupRetries.Delete(sm)
+			smf_context.RemoveSMContext(sm.Ref)
+			return nil
+		}
+		return err
+	}
+	defer p.endSessionOperation(sm)
+	if p.smContextStore != nil {
+		for _, session := range sm.PFCPContext {
+			if session == nil || session.RemoteSEID == 0 {
+				continue
+			}
+			upf := smf_context.RetrieveUPFNodeByNodeID(session.NodeID)
+			if upf == nil {
+				return fmt.Errorf("PFCP cleanup UPF is unavailable")
+			}
+			results := make(chan SendPfcpResult, 1)
+			p.deletePfcpSession(upf, sm, results)
+			result := <-results
+			if result.Status != smf_context.SessionReleaseSuccess {
+				return fmt.Errorf("PFCP deletion remains pending: %v", result.Err)
+			}
+		}
+		if err := p.deleteSMContextSnapshot(sm); err != nil {
+			return err
+		}
+	}
+	if notify && sm.SmStatusNotifyUri != "" {
+		p.SendReleaseNotification(sm)
+		notify = false
+		p.cleanupRetries.Store(sm, false)
+	}
+	if err := p.removeSessionOwnershipTombstone(sm); err != nil {
+		return err
+	}
+	p.cleanupRetries.Delete(sm)
+	smf_context.RemoveSMContext(sm.Ref)
+	return nil
 }

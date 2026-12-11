@@ -4,12 +4,20 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 
 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
+	"github.com/free5gc/smf/pkg/factory"
+)
+
+// TS 29.244 Table 8.2.58-1 assigns SSET and MPAS to bits 4 and 6.
+const (
+	cpFeatureSSET = 1 << 3
+	cpFeatureMPAS = 1 << 5
 )
 
 // AssociationStateManager isolates PFCP protocol handling from SMF context.
@@ -39,9 +47,9 @@ func (s *PfcpServer) handleAssociationSetupRequest(
 ) (*message.AssociationSetupResponse, func()) {
 	responseIEs := []*ie.IE{
 		ie.NewCause(ie.CauseMandatoryIEMissing),
-		ie.NewCPFunctionFeatures(0),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
 	}
+	responseIEs = append(responseIEs, s.associationSetIEs()...)
 	if localNodeID := s.localNodeIDIE(); localNodeID != nil {
 		responseIEs = append([]*ie.IE{localNodeID}, responseIEs...)
 	}
@@ -219,12 +227,20 @@ func (s *PfcpServer) SendAssociationSetupRequest(
 	if err := validateAssociationDestination(s, addr); err != nil {
 		return nil, err
 	}
-	request := message.NewAssociationSetupRequest(
-		0, // TxTransaction assigns the final 24-bit sequence number.
+	config := s.associationConfig()
+	if config.UsesSSET() && config.SSETStandby {
+		return nil, fmt.Errorf("SSET standby must join the existing PFCP association")
+	}
+	ies := []*ie.IE{
 		s.localNodeIDIE(),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
-		ie.NewCPFunctionFeatures(0),
-	)
+	}
+	ies = append(ies, s.associationSetIEs()...)
+	if config.UsesSSET() {
+		// TS 29.244 6.2.6.2.2: a repeated Setup would otherwise remove the existing sessions.
+		ies = append(ies, ie.New(ie.PFCPSessionRetentionInformation, nil))
+	}
+	request := message.NewAssociationSetupRequest(0, ies...) // TxTransaction assigns the sequence.
 	received, err := s.sendRequest(ctx, request, addr)
 	if err != nil {
 		return nil, fmt.Errorf("PFCP Association Setup Request to %v: %w", addr, err)
@@ -244,6 +260,34 @@ func (s *PfcpServer) SendAssociationSetupRequest(
 	}
 	if err = requireAcceptedCause(response.Cause); err != nil {
 		return nil, fmt.Errorf("PFCP Association Setup Response from %v: %w", addr, err)
+	}
+	return response, nil
+}
+
+// UpdateSharedAssociation confirms an existing SSET association from another
+// member without replacing it. TS 29.244 5.22.2 (3) allows members to update it.
+func (s *PfcpServer) UpdateSharedAssociation(
+	ctx context.Context, addr *net.UDPAddr,
+) (*message.AssociationUpdateResponse, error) {
+	if err := validateAssociationDestination(s, addr); err != nil {
+		return nil, err
+	}
+	if !s.associationConfig().UsesSSET() {
+		return nil, fmt.Errorf("shared association update requires SSET")
+	}
+	received, err := s.sendRequest(ctx, message.NewAssociationUpdateRequest(0, s.localNodeIDIE()), addr)
+	if err != nil {
+		return nil, fmt.Errorf("update shared PFCP association to %v: %w", addr, err)
+	}
+	response, ok := received.(*message.AssociationUpdateResponse)
+	if !ok || response.NodeID == nil || response.Cause == nil {
+		return nil, fmt.Errorf("invalid shared PFCP association response from %v", addr)
+	}
+	if _, err = nodeIDFromIE(response.NodeID); err != nil {
+		return nil, err
+	}
+	if err = requireAcceptedCause(response.Cause); err != nil {
+		return response, err
 	}
 	return response, nil
 }
@@ -286,11 +330,18 @@ func validateAssociationDestination(s *PfcpServer, addr *net.UDPAddr) error {
 	return nil
 }
 
+func (s *PfcpServer) associationConfig() *factory.PFCP {
+	if s != nil && s.smfIface != nil && s.Config() != nil &&
+		s.Config().Configuration != nil {
+		return s.Config().Configuration.PFCP
+	}
+	return nil
+}
+
 func (s *PfcpServer) localNodeIDIE() *ie.IE {
 	nodeID := ""
-	if s != nil && s.smfIface != nil && s.Config() != nil &&
-		s.Config().Configuration != nil && s.Config().Configuration.PFCP != nil {
-		nodeID = s.Config().Configuration.PFCP.NodeID
+	if config := s.associationConfig(); config != nil {
+		nodeID = config.AssociationNodeID()
 	}
 	if nodeID == "" && s != nil {
 		nodeID = s.addr
@@ -299,6 +350,32 @@ func (s *PfcpServer) localNodeIDIE() *ie.IE {
 		return nil
 	}
 	return ie.NewNodeIDHeuristic(nodeID)
+}
+
+func (s *PfcpServer) associationSetIEs() []*ie.IE {
+	config := s.associationConfig()
+	if config == nil || config.SMFSetID == "" {
+		return []*ie.IE{ie.NewCPFunctionFeatures(0)}
+	}
+	if config.UsesSSET() {
+		fields := []*ie.IE{ie.NewCPFunctionFeatures(cpFeatureSSET)}
+		for _, address := range config.SSETPeerAddresses {
+			ip := net.ParseIP(address)
+			if v4 := ip.To4(); v4 != nil {
+				fields = append(fields, ie.NewAlternativeSMFIPAddress(v4, nil))
+			} else {
+				fields = append(fields, ie.NewAlternativeSMFIPAddress(nil, ip))
+			}
+		}
+		return fields
+	}
+	setID := strings.ToLower(config.SMFSetID)
+	// TS 29.244 §8.2.131 places a spare octet before the DNS labels.
+	setIE := ie.NewSMFSetID(setID)
+	setIE.Payload = append([]byte{0}, setIE.Payload...)
+	setIE.SetLength()
+	// TS 29.244 5.22.3 (1): each SMF advertises MPAS and the common SMF Set ID.
+	return []*ie.IE{ie.NewCPFunctionFeatures(cpFeatureMPAS), setIE}
 }
 
 func nodeIDFromIE(nodeIDIE *ie.IE) (pfcptype.NodeID, error) {

@@ -53,6 +53,108 @@ func (f *fakeActivePFCPClient) SendHeartbeatRequest(
 	return f.heartbeat(addr)
 }
 
+type fakeSharedAssociationClient struct {
+	fakeActivePFCPClient
+	update func() (*message.AssociationUpdateResponse, error)
+}
+
+func (f *fakeSharedAssociationClient) UpdateSharedAssociation(
+	context.Context, *net.UDPAddr,
+) (*message.AssociationUpdateResponse, error) {
+	return f.update()
+}
+
+func TestSSETStandbyAdoptsExistingUPFAssociation(t *testing.T) {
+	upf := newActiveAssociationTestUPF(t)
+	p := &Processor{ProcessorSmf: reportTakeoverTestApp{config: &factory.Config{
+		Configuration: &factory.Configuration{PFCP: &factory.PFCP{
+			AssociationMode: "sset", SMFSetID: "setha.smfset.example.org", SSETStandby: true,
+		}},
+	}}}
+	recoveryTime := time.Now().UTC().Truncate(time.Second)
+	shared := false
+	p.SetActivePFCPClient(&fakeSharedAssociationClient{
+		fakeActivePFCPClient: fakeActivePFCPClient{
+			setup: func(*net.UDPAddr) (*message.AssociationSetupResponse, error) {
+				t.Fatal("standby must not send Association Setup")
+				return nil, nil
+			},
+			heartbeat: func(*net.UDPAddr) (*message.HeartbeatResponse, error) {
+				return message.NewHeartbeatResponse(1, ie.NewRecoveryTimeStamp(recoveryTime)), nil
+			},
+		},
+		update: func() (*message.AssociationUpdateResponse, error) {
+			if !shared {
+				return nil, errors.New("no established association")
+			}
+			return message.NewAssociationUpdateResponse(1, ie.NewCause(ie.CauseRequestAccepted)), nil
+		},
+	})
+	if err := p.setupPfcpAssociation(context.Background(), upf, ""); err == nil {
+		t.Fatal("standby adopted a missing Association")
+	}
+	shared = true
+	if err := p.setupPfcpAssociation(context.Background(), upf, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !upf.RecoveryTimeStamp().Equal(recoveryTime) {
+		t.Fatalf("unexpected UPF epoch %v", upf.RecoveryTimeStamp())
+	}
+}
+
+func TestSSETLeaseHolderOnlySetsUpAfterMissingAssociation(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		cause uint8
+		setup bool
+	}{
+		{name: "reuse", cause: ie.CauseRequestAccepted},
+		{name: "bootstrap", cause: ie.CauseNoEstablishedPFCPAssociation, setup: true},
+		{name: "rejection", cause: ie.CauseRequestRejected},
+		{name: "timeout"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upf := newActiveAssociationTestUPF(t)
+			p := &Processor{ProcessorSmf: reportTakeoverTestApp{config: &factory.Config{
+				Configuration: &factory.Configuration{PFCP: &factory.PFCP{
+					AssociationMode: "sset", SMFSetID: "setha.smfset.example.org", ActiveSetLease: true,
+				}},
+			}}}
+			recoveryTime := time.Now().UTC().Truncate(time.Second)
+			setup := false
+			p.SetActivePFCPClient(&fakeSharedAssociationClient{
+				fakeActivePFCPClient: fakeActivePFCPClient{
+					setup: func(*net.UDPAddr) (*message.AssociationSetupResponse, error) {
+						setup = true
+						return message.NewAssociationSetupResponse(1,
+							ie.NewRecoveryTimeStamp(recoveryTime),
+							ie.NewUPFunctionFeatures(0, 0, 0x08),
+						), nil
+					},
+					heartbeat: func(*net.UDPAddr) (*message.HeartbeatResponse, error) {
+						return message.NewHeartbeatResponse(1, ie.NewRecoveryTimeStamp(recoveryTime)), nil
+					},
+				},
+				update: func() (*message.AssociationUpdateResponse, error) {
+					if tt.cause == 0 {
+						return nil, context.DeadlineExceeded
+					}
+					response := message.NewAssociationUpdateResponse(1, ie.NewCause(tt.cause))
+					if tt.cause == ie.CauseRequestAccepted {
+						return response, nil
+					}
+					return response, errors.New("association update rejected")
+				},
+			})
+			err := p.setupPfcpAssociation(context.Background(), upf, "")
+			wantErr := tt.cause != ie.CauseRequestAccepted && !tt.setup
+			if setup != tt.setup || (err != nil) != wantErr {
+				t.Fatalf("Setup sent = %t, want %t, error = %v, expect error = %t", setup, tt.setup, err, wantErr)
+			}
+		})
+	}
+}
+
 func (f *fakeActivePFCPClient) SendAssociationReleaseRequest(
 	ctx context.Context,
 	addr *net.UDPAddr,

@@ -124,6 +124,10 @@ func (p *Processor) terminateAssociationAffectedPDUSession(
 	if !pduSessionUsesUPF(smContext, releasingUPF) {
 		return 0, 0, nil
 	}
+	if err := p.beginSessionOperation(smContext); err != nil {
+		return 0, 0, err
+	}
+	defer p.endSessionOperation(smContext)
 
 	var deletionErrors []error
 	for _, sessionContext := range smContext.PFCPContext {
@@ -178,18 +182,7 @@ func (p *Processor) deleteAssociationPFCPSession(
 	if err := upf.IsAssociated(); err != nil {
 		return err
 	}
-	client, ok := p.getActivePFCPClient().(associationReleaseSessionDeletionClient)
-	if !ok {
-		return fmt.Errorf("active PFCP client does not support context-aware Session Deletion")
-	}
-
-	request := message.NewSessionDeletionRequest(0, 0, sessionContext.RemoteSEID, 0, 0)
-	response, err := client.SendSessionDeletionRequest(
-		ctx,
-		request,
-		&net.UDPAddr{IP: upf.NodeID.ResolveNodeIdToIp(), Port: pfcpPeerPort},
-		sessionContext.LocalSEID,
-	)
+	response, err := p.requestSessionDeletion(ctx, upf, smContext, sessionContext.LocalSEID, sessionContext.RemoteSEID)
 	if err != nil {
 		return err
 	}

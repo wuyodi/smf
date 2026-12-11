@@ -2,10 +2,12 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -246,50 +248,16 @@ func TestModifyIndicationReleasingSplitIsConfirmed(t *testing.T) {
 	require.Equal(t, smf_context.Active, e.sm.State())
 }
 
-// newModIndSplitTestEnv builds an Active session from real PCC rules, the
-// default rule and a non-default QoS flow (QFI 2), on a user-plane topology,
-// installed in the UPF as establishment did.
-func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
-	t.Helper()
-	const upfAddr = "192.0.2.58"
-	config := &factory.Config{
-		Info: &factory.Info{Description: "Modify Indication split regression"},
-		Configuration: &factory.Configuration{
-			Sbi:  &factory.Sbi{},
-			PFCP: &factory.PFCP{ExternalAddr: modIndTestCPNodeID, NodeID: modIndTestCPNodeID},
-			UserPlaneInformation: factory.UserPlaneInformation{
-				UPNodes: map[string]*factory.UPNode{
-					"SplitGNB": {Type: "AN"},
-					"SplitUPF": {
-						Type: "UPF", NodeID: upfAddr, Addr: upfAddr,
-						SNssaiInfos: []*factory.SnssaiUpfInfoItem{{
-							SNssai: &models.Snssai{Sst: 1, Sd: "010203"},
-							DnnUpfInfoList: []*factory.DnnUpfInfoItem{{
-								Dnn: modIndTestDNN, Pools: []*factory.UEIPPool{{Cidr: "10.62.0.0/16"}},
-							}},
-						}},
-						InterfaceUpfInfoList: []*factory.InterfaceUpfInfoItem{{
-							InterfaceType: "N3", Endpoints: []string{upfAddr}, NetworkInstances: []string{modIndTestDNN},
-						}},
-					},
-				},
-				Links: []*factory.UPLink{{A: "SplitGNB", B: "SplitUPF"}},
-			},
-		},
-	}
-	require.NoError(t, smf_context.InitSmfContext(config))
-	oldConfig := factory.SmfConfig
-	factory.SmfConfig = config
-	t.Cleanup(func() { factory.SmfConfig = oldConfig })
-	for _, node := range smf_context.GetUserPlaneInformation().UPFs {
-		node.UPF.EstablishAssociation(context.Background())
-		t.Cleanup(node.UPF.CancelAssociation)
-	}
+const modIndSplitUPFAddr = "192.0.2.58"
 
-	sm := smf_context.NewSMContext("imsi-208930000000257", 6)
+// newModIndSplitSession adds one Active session with real PCC rules to the
+// current user plane; each call allocates its own UE IP, TEIDs and rule IDs.
+func newModIndSplitSession(t *testing.T, supi string, pduID int32, remoteSEID uint64) *smf_context.SMContext {
+	t.Helper()
+	sm := smf_context.NewSMContext(supi, pduID)
 	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
 	sm.Smf_PDUSess_SmContextCreateData = &models.Smf_PDUSess_SmContextCreateData{
-		Supi: "imsi-208930000000257", PduSessionId: 6, Dnn: modIndTestDNN,
+		Supi: supi, PduSessionId: pduID, Dnn: modIndTestDNN,
 		SNssai: &models.Snssai{Sst: 1, Sd: "010203"},
 	}
 	sm.SelectedPDUSessionType = 1 // IPv4
@@ -329,8 +297,52 @@ func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
 	}))
 	require.NoError(t, sm.SelectDefaultDataPath())
 	sm.Tunnel.UpdateANInformation(net.ParseIP("10.100.0.5").To4(), 0x42)
-	sm.PFCPContext[upfAddr].RemoteSEID = 0x258
+	sm.PFCPContext[modIndSplitUPFAddr].RemoteSEID = remoteSEID
 	sm.SetState(smf_context.Active)
+	return sm
+}
+
+// newModIndSplitTestEnv builds an Active session from real PCC rules, the
+// default rule and a non-default QoS flow (QFI 2), on a user-plane topology,
+// installed in the UPF as establishment did.
+func newModIndSplitTestEnv(t *testing.T) *modIndTestEnv {
+	t.Helper()
+	const upfAddr = modIndSplitUPFAddr
+	config := &factory.Config{
+		Info: &factory.Info{Description: "Modify Indication split regression"},
+		Configuration: &factory.Configuration{
+			Sbi:  &factory.Sbi{},
+			PFCP: &factory.PFCP{ExternalAddr: modIndTestCPNodeID, NodeID: modIndTestCPNodeID},
+			UserPlaneInformation: factory.UserPlaneInformation{
+				UPNodes: map[string]*factory.UPNode{
+					"SplitGNB": {Type: "AN"},
+					"SplitUPF": {
+						Type: "UPF", NodeID: upfAddr, Addr: upfAddr,
+						SNssaiInfos: []*factory.SnssaiUpfInfoItem{{
+							SNssai: &models.Snssai{Sst: 1, Sd: "010203"},
+							DnnUpfInfoList: []*factory.DnnUpfInfoItem{{
+								Dnn: modIndTestDNN, Pools: []*factory.UEIPPool{{Cidr: "10.62.0.0/16"}},
+							}},
+						}},
+						InterfaceUpfInfoList: []*factory.InterfaceUpfInfoItem{{
+							InterfaceType: "N3", Endpoints: []string{upfAddr}, NetworkInstances: []string{modIndTestDNN},
+						}},
+					},
+				},
+				Links: []*factory.UPLink{{A: "SplitGNB", B: "SplitUPF"}},
+			},
+		},
+	}
+	require.NoError(t, smf_context.InitSmfContext(config))
+	oldConfig := factory.SmfConfig
+	factory.SmfConfig = config
+	t.Cleanup(func() { factory.SmfConfig = oldConfig })
+	for _, node := range smf_context.GetUserPlaneInformation().UPFs {
+		node.UPF.EstablishAssociation(context.Background())
+		t.Cleanup(node.UPF.CancelAssociation)
+	}
+
+	sm := newModIndSplitSession(t, "imsi-208930000000257", 6, 0x258)
 
 	client := &tiPFCPClient{requests: make(chan *message.SessionModificationRequest, 4)}
 	e := &modIndTestEnv{p: newEventExposureProcessor(t), sm: sm, pfcp: client}
@@ -380,6 +392,73 @@ func (e *modIndTestEnv) requireSplitConfirmed(t *testing.T, rec *httptest.Respon
 func TestModifyIndicationSplitIsConfirmed(t *testing.T) {
 	e := newModIndSplitTestEnv(t)
 	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+}
+
+type mobilitySnapshotStore struct {
+	recordingSMContextStore
+	failWrite bool
+	writes    int
+}
+
+func (s *mobilitySnapshotStore) save(
+	ctx context.Context, snapshot smf_context.SMContextSnapshot, ownership smContextOwnership,
+) error {
+	s.writes++
+	if s.failWrite {
+		return errors.New("MongoDB unavailable")
+	}
+	return s.recordingSMContextStore.save(ctx, snapshot, ownership)
+}
+
+func TestModifyIndicationWriteFailureConfirmsSplitAndRetriesSnapshot(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	store := &mobilitySnapshotStore{failWrite: true}
+	e.p.smContextStore = store
+
+	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+	require.Equal(t, 1, store.writes)
+	due, pending := e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending)
+	retryHASnapshot(t, e.p, e.sm, due.(time.Time))
+	require.Equal(t, 2, store.writes)
+	due, pending = e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending, "temporary failure must leave the retry pending")
+
+	store.failWrite = false
+	e.sm.Tunnel.ANInformation.TEID++
+	retryHASnapshot(t, e.p, e.sm, due.(time.Time))
+	require.Equal(t, 3, store.writes)
+	require.True(t, store.snapshot.NRDCIndicator)
+	require.Equal(t, "10.100.0.9", store.snapshot.SecondaryANIP.String())
+	require.Equal(t, uint32(0x77), store.snapshot.SecondaryANTEID)
+	require.Equal(t, e.sm.Tunnel.ANInformation.TEID, store.snapshot.ANTEID)
+	_, pending = e.p.snapshotRetries.Load(e.sm)
+	require.False(t, pending)
+	require.Empty(t, e.pfcp.requests, "snapshot retry must not change N4 state")
+}
+
+func TestModifyIndicationSnapshotRetryDoesNotRecreateReleasedContext(t *testing.T) {
+	e := newModIndSplitTestEnv(t)
+	store := &mobilitySnapshotStore{failWrite: true}
+	e.p.smContextStore = store
+	e.requireSplitConfirmed(t, e.sendModifyIndication(t, modIndSplitTransfer()))
+	due, pending := e.p.snapshotRetries.Load(e.sm)
+	require.True(t, pending)
+
+	for _, session := range e.sm.PFCPContext {
+		session.RemoteSEID = 0
+	}
+	e.sm.PFCPReleaseDone = true
+	release := haReleaseRequest(t, e.p, e.sm)
+	require.Equal(t, http.StatusNoContent, release.Code)
+	require.True(t, store.deleted.Load())
+
+	store.failWrite = false
+	retryHASnapshot(t, e.p, e.sm, due.(time.Time))
+	require.Equal(t, 1, store.writes, "release must cancel the pending write")
+	_, pending = e.p.snapshotRetries.Load(e.sm)
+	require.False(t, pending)
+	require.True(t, releasedTestRemoved(e.sm.Ref))
 }
 
 // A split the SMF accepted but the UPF refused is answered with the

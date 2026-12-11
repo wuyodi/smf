@@ -114,20 +114,25 @@ func (s *PfcpServer) SendSessionModificationRequest(
 			"received unexpected response %T for PFCP Session Modification Request", received,
 		)
 	}
-	if response.SEID() != localSEID {
-		return nil, fmt.Errorf(
-			"PFCP Session Modification Response from %v has SEID %d, want %d",
-			addr, response.SEID(), localSEID,
-		)
-	}
 	if response.Cause == nil {
 		return nil, fmt.Errorf(
 			"PFCP Session Modification Response from %v is missing Cause", addr,
 		)
 	}
-	if _, err = response.Cause.Cause(); err != nil {
+	cause, err := response.Cause.Cause()
+	if err != nil {
 		return nil, fmt.Errorf(
 			"decode PFCP Session Modification Response Cause from %v: %w", addr, err,
+		)
+	}
+	// A UPF that rejects a takeover may have no CP F-SEID for the
+	// requesting SMF. It can return the rejection with header SEID zero.
+	takeover := request.NodeID != nil || (s.associationConfig().UsesSSET() && request.CPFSEID != nil)
+	takeoverRejection := takeover && response.SEID() == 0 && cause >= ie.CauseRequestRejected
+	if response.SEID() != localSEID && !takeoverRejection {
+		return nil, fmt.Errorf(
+			"PFCP Session Modification Response from %v has SEID %d, want %d",
+			addr, response.SEID(), localSEID,
 		)
 	}
 	return response, nil

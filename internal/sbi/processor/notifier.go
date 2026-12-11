@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -38,6 +39,13 @@ func (p *Processor) chargingNotificationProcedure(
 	if smContext := smf_context.GetSMContextByRef(smContextRef); smContext != nil {
 		smContext.SMLock.Lock()
 		defer smContext.SMLock.Unlock()
+		if err := p.beginSessionOperation(smContext); err != nil {
+			if errors.Is(err, ErrSMContextOwnershipLost) {
+				return openapi.ProblemDetailsDataNotFound("SM context is not owned by this SMF generation")
+			}
+			return openapi.ProblemDetailsSystemFailure("Unable to reserve SM context operation")
+		}
+		defer p.endSessionOperation(smContext)
 		upfUrrMap := make(map[string][]*smf_context.URR)
 		for _, reauthorizeDetail := range req.ReauthorizationDetails {
 			rg := reauthorizeDetail.RatingGroup
@@ -99,6 +107,10 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
 
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+	if !p.allowSBISessionOperation(c, smContext) {
+		return
+	}
+	defer p.endSessionOperation(smContext)
 
 	smContext.CheckState(smf_context.Active)
 	// Wait till the state becomes Active again

@@ -104,9 +104,15 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
-	// Check duplicate SM Context
+	// TS 29.502 5.2.2.2.1: replace the old context for the same PDU Session ID
+	// and notify its status URI if the new URI differs.
 	if dup_smCtx := smf_context.GetSMContextById(createData.Supi, createData.PduSessionId); dup_smCtx != nil {
-		p.HandlePDUSessionSMContextLocalRelease(dup_smCtx, createData)
+		if err := p.HandlePDUSessionSMContextLocalRelease(dup_smCtx, createData); err != nil {
+			dup_smCtx.Log.Warnf("Cannot replace duplicate SM context: %v", err)
+			p.makeEstRejectRes(c, establishmentRequest.PDUSessionID(), establishmentRequest.ProcedureTransactionID(),
+				nasie.Cause5GSM_NwFailure, smContextStoreProblem(c))
+			return
+		}
 	}
 
 	smContext := smf_context.NewSMContext(createData.Supi, createData.PduSessionId)
@@ -153,6 +159,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	} else {
 		smContext.Log.Infoln("Send NF Discovery Serving UDM Successfully")
 	}
+	smContext.SelectedUDMProfile = smf_context.GetSelf().UDMProfile
 
 	smPlmnID := createData.Guami.PlmnId
 
@@ -326,15 +333,29 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
+	// With MongoDB, persist generation 1 before N4 establishment so the UPF starts
+	// with the same fence. Without persistence, generation stays zero and the IE is omitted.
+	if !p.persistNewSMContext(c, smContext) {
+		return
+	}
+
 	// generate goroutine to handle PFCP and
 	// reply PDUSessionSMContextCreate rsp immediately
 	needUnlock = false
 	go func() {
 		defer smContext.SMLock.Unlock()
+		defer p.endSessionOperation(smContext)
 
 		smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
 
 		handler := func(smContext *smf_context.SMContext, success bool) {
+			if success {
+				if err := p.saveSMContext(smContext); err != nil {
+					smContext.Log.Errorf("Save established N4 session: %v", err)
+					p.releaseSession(smContext)
+					success = false
+				}
+			}
 			p.EstHandler(isDone, smContext, success)
 		}
 
@@ -383,32 +404,26 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 	var n2Buf []byte
 	var err error
 
-	smContext := smf_context.GetSMContextByRef(smContextRef)
+	smContext, takeoverErr := p.lookupOrTakeoverSMContext(smContextRef)
+
+	if smContext == nil {
+		problem := takeoverLookupProblem(c, smContextRef, takeoverErr)
+		renderSMContextUpdateReservationError(c, body.JsonData, models.Smf_PDUSess_UpCnxState_DEACTIVATED, problem)
+		return
+	}
 
 	upi := smf_context.GetUserPlaneInformation()
 	upi.Mu.RLock()
 	defer upi.Mu.RUnlock()
 
-	if smContext == nil {
-		logger.PduSessLog.Warnf("SMContext[%s] is not found", smContextRef)
-
-		updateSmContextError := models.UpdateSmContextResponse400{
-			JsonData: &models.Smf_PDUSess_SmContextUpdateError{
-				UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
-				Error: &models.Smf_PDUSess_ExtProblemDetails{
-					Type:   "Resource Not Found",
-					Title:  "SMContext Ref is not found",
-					Status: http.StatusNotFound,
-				},
-			},
-		}
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, updateSmContextError.JsonData.Error.Title)
-		c.JSON(http.StatusNotFound, updateSmContextError)
-		return
-	}
-
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+
+	if problem := p.reserveSBISessionOperation(c, smContext); problem != nil {
+		renderSMContextUpdateReservationError(c, body.JsonData, smContext.UpCnxState, problem)
+		return
+	}
+	defer p.endSessionOperation(smContext)
 
 	var sendPFCPModification bool
 	var createdIndirectForwarding bool
@@ -557,7 +572,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			}
 
 			response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "PDUSessionModificationReject"}
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			p.renderStoredSMContextUpdate(c, smContext, response)
 			return
 		case *message.PDUSessModComplete:
 			smContext.StopT3591()
@@ -1224,6 +1239,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			pfcpResponseStatus = p.updateAnUpfPfcpSession(smContext, pdrList, farList, barList, qerList, urrList)
 		}
 
+		var renderSuccess bool
 		switch pfcpResponseStatus {
 		case smf_context.SessionUpdateSuccess:
 			smContext.Log.Traceln("In case SessionUpdateSuccess")
@@ -1231,7 +1247,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 				smContext.RemoveIndirectForwardingTunnel()
 			}
 			smContext.SetState(smf_context.Active)
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			renderSuccess = true
 		case smf_context.SessionUpdateFailed:
 			smContext.Log.Traceln("In case SessionUpdateFailed")
 			if restoreSplitState != nil {
@@ -1261,7 +1277,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 
 			smContext.Log.Traceln("In case SessionReleaseSuccess")
 			smContext.SetState(smf_context.InActivePending)
-			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+			renderSuccess = true
 
 		case smf_context.SessionReleaseFailed:
 			// Update SmContext Request(N1 PDU Session Release Request)
@@ -1289,15 +1305,18 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 			c.JSON(int(problemDetail.Status), errResponse)
 		}
 		smContext.PostRemoveDataPath()
+		if renderSuccess {
+			p.renderStoredSMContextUpdate(c, smContext, response)
+		}
 	case smf_context.ModificationPending:
 		smContext.Log.Traceln("In case ModificationPending")
 		smContext.SetState(smf_context.Active)
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	case smf_context.InActive, smf_context.InActivePending:
 		smContext.Log.Traceln("In case InActive, InActivePending")
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	default:
-		c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+		p.renderStoredSMContextUpdate(c, smContext, response)
 	}
 
 	if smContext.PDUSessionRelease_DUE_TO_DUP_PDU_ID {
@@ -1306,6 +1325,68 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
 		// So, local release smCtx and notify AMF after sending PDUSessionResourceReleaseCommand
 		p.RemoveSMContextFromAllNF(smContext, true)
 	}
+}
+
+// renderSMContextUpdateReservationError builds a procedure-specific rejection.
+// This SMF has no reservation to alter the session or its N4 state.
+func renderSMContextUpdateReservationError(
+	c *gin.Context,
+	request *models.Smf_PDUSess_SmContextUpdateData,
+	currentUPState models.Smf_PDUSess_UpCnxState,
+	problem *models.Smf_PDUSess_ExtProblemDetails,
+) {
+	// TS 29.502 Table 6.1.3.3.4.2.2-2: procedure errors use SmContextUpdateError.
+	body := &models.Smf_PDUSess_SmContextUpdateError{Error: problem}
+	if request == nil {
+		c.JSON(int(problem.Status), body)
+		return
+	}
+	// TS 29.502 6.1.6.2.36: include upCnxState in errors for UP activation or deactivation.
+	switch request.UpCnxState {
+	case models.Smf_PDUSess_UpCnxState_ACTIVATING:
+		body.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+	case models.Smf_PDUSess_UpCnxState_DEACTIVATED:
+		// The rejected request did not release the N3 tunnel.
+		body.UpCnxState = currentUPState
+		if body.UpCnxState == "" {
+			body.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
+		}
+	}
+
+	cause := &ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified}
+	var infoType models.Smf_PDUSess_N2SmInfoType
+	var transfer []byte
+	var err error
+	switch {
+	// TS 29.502 5.2.2.3.3: carry the Path Switch Request Unsuccessful Transfer.
+	case request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ:
+		infoType = models.Smf_PDUSess_N2SmInfoType_PATH_SWITCH_REQ_FAIL
+		transfer, err = smf_context.BuildPathSwitchRequestUnsuccessfulTransfer(cause)
+	// TS 29.502 5.2.2.3.4.2: carry the Handover Preparation Unsuccessful Transfer.
+	case request.HoState == models.Smf_PDUSess_HoState_PREPARING,
+		request.HoState == models.Smf_PDUSess_HoState_PREPARED,
+		request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQUIRED,
+		request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_REQ_ACK,
+		request.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_HANDOVER_RES_ALLOC_FAIL:
+		infoType = models.Smf_PDUSess_N2SmInfoType_HANDOVER_PREP_FAIL
+		transfer, err = ngapie.MarshalBinary(&ngapie.HandoverPreparationUnsuccessfulTransfer{
+			Cause: &ngapie.Cause{Choice: cause},
+		})
+	default:
+		c.JSON(int(problem.Status), body)
+		return
+	}
+	if err != nil {
+		logger.PduSessLog.Errorf("Encode %s for SM context reservation rejection: %v", infoType, err)
+		c.JSON(int(problem.Status), body)
+		return
+	}
+	body.N2SmInfoType = infoType
+	body.N2SmInfo = &models.RefToBinaryData{ContentId: string(infoType)}
+	c.Render(int(problem.Status), openapi.MultipartRelatedRender{Data: models.UpdateSmContextResponse400{
+		JsonData:                  body,
+		BinaryDataN2SmInformation: related(string(infoType), transfer),
+	}})
 }
 
 // rejectPDUSessionResourceModifyIndication answers a PDU Session Resource
@@ -1319,16 +1400,14 @@ func (p *Processor) rejectPDUSessionResourceModifyIndication(
 	smContext.Log.Warnf("Reject PDU Session Resource Modify Indication: %v", reason)
 	smContext.SetState(smf_context.Active)
 	errResponse := models.UpdateSmContextResponse403{
-		JsonData: &models.Smf_PDUSess_SmContextUpdateError{
-			Error: &smf_errors.N2SmError,
-		},
+		JsonData: &models.Smf_PDUSess_SmContextUpdateError{Error: &smf_errors.N2SmError},
 	}
 	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errResponse.JsonData.Error.Cause)
 	buf, err := smf_context.BuildPDUSessionResourceModifyIndicationUnsuccessfulTransfer(
 		&ngapie.CauseMisc{Value: ngapie.CauseMiscPresentUnspecified})
 	if err != nil {
 		smContext.Log.Errorf("Build PDUSessionResourceModifyIndicationUnsuccessfulTransfer failed: %+v", err)
-		c.JSON(http.StatusForbidden, errResponse)
+		c.JSON(http.StatusForbidden, errResponse.JsonData)
 		return
 	}
 	errResponse.BinaryDataN2SmInformation = related("PDU_RES_MOD_IND_FAIL", buf)
@@ -1343,28 +1422,22 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 	smContextRef string,
 ) {
 	logger.PduSessLog.Infoln("In HandlePDUSessionSMContextRelease")
-	smContext := smf_context.GetSMContextByRef(smContextRef)
+	smContext, takeoverErr := p.lookupOrTakeoverSMContext(smContextRef)
 
 	if smContext == nil {
-		logger.PduSessLog.Warnf("SMContext[%s] is not found", smContextRef)
-
-		updateSmContextError := &models.UpdateSmContextResponse400{
-			JsonData: &models.Smf_PDUSess_SmContextUpdateError{
-				UpCnxState: models.Smf_PDUSess_UpCnxState_DEACTIVATED,
-				Error: &models.Smf_PDUSess_ExtProblemDetails{
-					Type:   "Resource Not Found",
-					Title:  "SMContext Ref is not found",
-					Status: http.StatusNotFound,
-				},
-			},
-		}
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, updateSmContextError.JsonData.Error.Title)
-		c.JSON(http.StatusNotFound, updateSmContextError)
+		problem := takeoverLookupProblem(c, smContextRef, takeoverErr)
+		c.Header("Content-Type", "application/problem+json")
+		c.JSON(int(problem.Status), models.ProblemDetails{Status: problem.Status, Cause: problem.Cause, Detail: problem.Detail})
 		return
 	}
 
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+
+	if !p.allowSBISessionOperation(c, smContext) {
+		return
+	}
+	defer p.endSessionOperation(smContext)
 
 	smContext.StopT3591()
 	smContext.StopT3592()
@@ -1405,6 +1478,17 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 
 		smContext.Log.Traceln("In case SessionReleaseSuccess")
 		smContext.SetState(smf_context.InActive)
+		if err := p.deleteSMContextSnapshot(smContext); err != nil {
+			smContext.Log.Errorf("Delete released SM context: %v", err)
+			details := smContextStoreProblem(c)
+			// TS 29.502 Table 6.1.3.3.4.3.2-2 NOTE 1: common Release errors
+			// use ProblemDetails as defined by TS 29.500 5.2.7.
+			c.Header("Content-Type", "application/problem+json")
+			c.JSON(http.StatusInternalServerError, models.ProblemDetails{
+				Status: details.Status, Cause: details.Cause,
+			})
+			return
+		}
 		c.Status(http.StatusNoContent)
 
 	case smf_context.SessionReleaseFailed:
@@ -1458,31 +1542,16 @@ func (p *Processor) HandlePDUSessionSMContextRelease(
 	p.RemoveSMContextFromAllNF(smContext, false)
 }
 
-// notifyOldAmfOfRelease sends the RELEASED notification to the callback URI the
-// released context was created with, but only when the incoming create carries
-// a different one: a same-URI registrant learns of the replacement through the
-// new context anyway. Terminal branches call it via `go` so a slow or
-// attacker-supplied URI cannot stall the release while SMLock is held.
-func (p *Processor) notifyOldAmfOfRelease(smContext *smf_context.SMContext, newStatusUri string) {
-	if newStatusUri == smContext.SmStatusNotifyUri {
-		return
-	}
-	problemDetails, err := p.Consumer().SendSMContextStatusNotification(smContext.SmStatusNotifyUri)
-	if problemDetails != nil {
-		smContext.Log.Warnf("Send SMContext Status Notification Problem[%+v]", problemDetails)
-	} else if err != nil {
-		smContext.Log.Warnf("Send SMContext Status Notification Error[%v]", err)
-	} else {
-		smContext.Log.Traceln("Send SMContext Status Notification successfully")
-	}
-}
-
 func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 	smContext *smf_context.SMContext, createData *models.Smf_PDUSess_SmContextCreateData,
-) {
+) error {
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
+	if err := p.beginSessionOperation(smContext); err != nil {
+		return err
+	}
+	defer p.endSessionOperation(smContext)
 	// remove SM Policy Association
 	if smContext.SMPolicyID != "" {
 		if err := p.Consumer().SendSMPolicyAssociationTermination(smContext); err != nil {
@@ -1530,8 +1599,15 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
 	// async so a slow or attacker-supplied URI cannot stall the release while
 	// SMLock is held.
 	p.ReleaseChargingSession(smContext)
-	go p.notifyOldAmfOfRelease(smContext, createData.SmContextStatusUri)
-	p.RemoveSMContextFromAllNF(smContext, false)
+	p.RemoveSMContextFromAllNF(smContext, createData.SmContextStatusUri != smContext.SmStatusNotifyUri)
+	if smContext.PFCPReleaseDone {
+		// Retire the released snapshot while holding ownership. The cleanup
+		// worker still needs the ownership record to notify the old AMF.
+		if err := p.deleteSMContextSnapshot(smContext); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *Processor) releaseSession(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
@@ -1577,10 +1653,7 @@ func (p *Processor) makeEstRejectRes(
 	sbiError *models.Smf_PDUSess_ExtProblemDetails,
 ) {
 	postSmContextsError := models.PostSmContextsResponse403{
-		JsonData: &models.Smf_PDUSess_SmContextCreateError{
-			Error:   sbiError,
-			N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
-		},
+		JsonData: &models.Smf_PDUSess_SmContextCreateError{Error: sbiError},
 	}
 	reject := &message.PDUSessEstRej{
 		PDUSessId: pduSessionID,
@@ -1590,7 +1663,9 @@ func (p *Processor) makeEstRejectRes(
 	if buf, err := reject.MarshalBinary(); err != nil {
 		logger.PduSessLog.Errorf("Build GSM PDUSessionEstablishmentReject failed: %+v", err)
 	} else {
-		postSmContextsError.BinaryDataN1SmMessage = related("GSM_NAS", buf)
+		const n1ContentID = "n1SmMsg"
+		postSmContextsError.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: n1ContentID}
+		postSmContextsError.BinaryDataN1SmMessage = related(n1ContentID, buf)
 	}
 	p.nasErrorResponse(c, int(sbiError.Status), postSmContextsError)
 }
@@ -1628,6 +1703,11 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 			smContext.SMLock.Lock()
 			defer smContext.SMLock.Unlock()
 
+			if !p.allowSessionOperation(smContext) {
+				return
+			}
+			defer p.endSessionOperation(smContext)
+
 			rspData, errMsgTransfer := p.Consumer().
 				N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
 			if errMsgTransfer != nil {
@@ -1645,9 +1725,11 @@ func (p *Processor) sendGSMPDUSessionReleaseCommand(smContext *smf_context.SMCon
 		}, func() {
 			smContext.Log.Warn("T3592 Expires 3 times, abort notification procedure")
 			smContext.SMLock.Lock()
+			defer smContext.SMLock.Unlock()
+			if !p.allowSessionOperation(smContext) { return }
+			defer p.endSessionOperation(smContext)
 			smContext.T3592 = nil
 			p.SendReleaseNotification(smContext)
-			smContext.SMLock.Unlock()
 		})
 	}
 }
@@ -1681,6 +1763,10 @@ func (p *Processor) sendGSMPDUSessionModificationCommand(smContext *smf_context.
 		smContext.T3591 = smf_context.NewTimer(t3591.ExpireTime, t3591.MaxRetryTimes, func(expireTimes int32) {
 			smContext.SMLock.Lock()
 			defer smContext.SMLock.Unlock()
+			if !p.allowSessionOperation(smContext) {
+				return
+			}
+			defer p.endSessionOperation(smContext)
 			rspData, errMsgTransfer := p.Consumer().
 				N1N2MessageTransfer(ctx, smContext.Supi, n1n2Request, smContext.CommunicationClientApiPrefix)
 			if errMsgTransfer != nil {
@@ -1705,6 +1791,7 @@ func (p *Processor) nasErrorResponse(
 	status int,
 	errBody models.PostSmContextsResponse403,
 ) {
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errBody.JsonData.Error.Cause)
 	switch status {
 	case http.StatusForbidden,
 		http.StatusNotFound,
@@ -1725,6 +1812,5 @@ func (p *Processor) nasErrorResponse(
 			return
 		}
 	}
-	c.Set(sbi.IN_PB_DETAILS_CTX_STR, errBody.JsonData.Error.Cause)
-	c.JSON(status, errBody)
+	c.JSON(status, errBody.JsonData)
 }
