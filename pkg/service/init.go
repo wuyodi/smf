@@ -51,6 +51,8 @@ type SmfApp struct {
 	pfcpTerminate       func()
 	closeSMContextStore func() error
 	setLease            *activeSetLease
+	n4Agent             *n4VIPAgent
+	endpointSlice       *activeEndpointSlice
 }
 
 func GetApp() SmfAppInterface {
@@ -133,6 +135,10 @@ func NewApp(
 		smf.setLease, err = newActiveSetLease(pfcp)
 		if err == nil && len(smf.smfCtx.UserPlaneInformation.UPFs) == 0 {
 			err = fmt.Errorf("pfcp.activeSetLease requires a configured UPF")
+		}
+		if err == nil && pfcp.ActiveSetEndpointSlice != nil {
+			namespace, _ := smf.setLease.leaseMeta()
+			smf.endpointSlice, err = newActiveEndpointSlice(namespace, pfcp.ActiveSetEndpointSlice)
 		}
 		if err != nil {
 			smf.cancel()
@@ -238,22 +244,25 @@ func (a *SmfApp) Start() {
 		}()
 	}
 	if a.setLease != nil {
+		pfcp := a.cfg.Configuration.PFCP
+		if !a.connectN4VIPAgent(pfcp.N4VIPAgent.Socket) {
+			return
+		}
+		defer func() { _ = a.n4Agent.close() }()
 		if err := a.setLease.run(a.ctx, func(leaderCtx context.Context) {
 			stop := context.AfterFunc(leaderCtx, a.cancel)
 			defer stop()
-			pfcp := a.cfg.Configuration.PFCP
-			if pfcp.SharedN4VIPInterface != "" {
-				if !waitForN4VIP(a.ctx, pfcp.SharedN4VIPInterface, pfcp.ListenAddr) {
-					return
-				}
-				go a.monitorN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr)
-				// The HA controller assigns the shared N4 VIP only after it has
-				// confirmed that the previous holder stopped or was fenced. That is
-				// the proof needed to stop waiting for the previous owner heartbeat.
-				// Without a shared VIP, takeover keeps waiting for heartbeat expiry.
-				if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
-					logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
-				}
+			if !a.assignN4VIP() {
+				return
+			}
+			if !hasN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr) {
+				logger.MainLog.Errorf("N4 VIP %s is missing from %s after assignment", pfcp.ListenAddr, pfcp.SharedN4VIPInterface)
+				a.cancel()
+				return
+			}
+			go a.monitorN4VIP(pfcp.SharedN4VIPInterface, pfcp.ListenAddr)
+			if err := a.processor.SupersedeSMContextOwners(leaderCtx); err != nil {
+				logger.MainLog.Warnf("Supersede previous SM context owners: %v", err)
 			}
 			a.startActive()
 		}); err != nil {
@@ -303,6 +312,11 @@ func (a *SmfApp) startActive() {
 		a.cancel()
 		a.WaitRoutineStopped()
 		return
+	}
+
+	if a.endpointSlice != nil {
+		a.wg.Add(1)
+		go func() { defer a.wg.Done(); a.endpointSlice.publish(a.ctx, a.SMFSetReady) }()
 	}
 
 	if a.cfg.AreMetricsEnabled() && a.metricsServer != nil {

@@ -441,15 +441,6 @@ func (p *Processor) transferPFCPControl(store *mongoSMContextStore, work *pendin
 		ipv6 = addr
 	}
 	ies := []*ie.IE{ie.NewFSEID(session.LocalSEID, addr.To4(), ipv6)}
-	config := p.Config().Configuration.PFCP
-	if !config.UsesSSET() {
-		// TS 29.244 5.22.3 (3): MPAS changes the controlling association's Node ID.
-		nodeID := ie.NewNodeIDHeuristic(config.NodeID)
-		if nodeID == nil {
-			return 0, false, errors.New("local PFCP Node ID is unavailable")
-		}
-		ies = append(ies, nodeID)
-	}
 	ies = append(ies, p.sessionGenerationIEs(sm)...)
 	req := message.NewSessionModificationRequest(0, 0, session.RemoteSEID, 0, 0, ies...)
 	if err := p.beginTakeoverSend(store, sm, reportIdentityKey(nodeIP.String(), addr, session.LocalSEID)); err != nil {

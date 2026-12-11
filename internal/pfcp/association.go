@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/wmnsk/go-pfcp/ie"
@@ -14,11 +13,8 @@ import (
 	"github.com/free5gc/smf/pkg/factory"
 )
 
-// TS 29.244 Table 8.2.58-1 assigns SSET and MPAS to bits 4 and 6.
-const (
-	cpFeatureSSET = 1 << 3
-	cpFeatureMPAS = 1 << 5
-)
+// TS 29.244 Table 8.2.58-1 assigns SSET to bit 4.
+const cpFeatureSSET = 1 << 3
 
 // AssociationStateManager isolates PFCP protocol handling from SMF context.
 // The runtime adapter will look up configured UPFs, update association state,
@@ -228,9 +224,6 @@ func (s *PfcpServer) SendAssociationSetupRequest(
 		return nil, err
 	}
 	config := s.associationConfig()
-	if config.UsesSSET() && config.SSETStandby {
-		return nil, fmt.Errorf("SSET standby must join the existing PFCP association")
-	}
 	ies := []*ie.IE{
 		s.localNodeIDIE(),
 		ie.NewRecoveryTimeStamp(s.RecoveryTime()),
@@ -353,29 +346,10 @@ func (s *PfcpServer) localNodeIDIE() *ie.IE {
 }
 
 func (s *PfcpServer) associationSetIEs() []*ie.IE {
-	config := s.associationConfig()
-	if config == nil || config.SMFSetID == "" {
-		return []*ie.IE{ie.NewCPFunctionFeatures(0)}
+	if s.associationConfig().UsesSSET() {
+		return []*ie.IE{ie.NewCPFunctionFeatures(cpFeatureSSET)}
 	}
-	if config.UsesSSET() {
-		fields := []*ie.IE{ie.NewCPFunctionFeatures(cpFeatureSSET)}
-		for _, address := range config.SSETPeerAddresses {
-			ip := net.ParseIP(address)
-			if v4 := ip.To4(); v4 != nil {
-				fields = append(fields, ie.NewAlternativeSMFIPAddress(v4, nil))
-			} else {
-				fields = append(fields, ie.NewAlternativeSMFIPAddress(nil, ip))
-			}
-		}
-		return fields
-	}
-	setID := strings.ToLower(config.SMFSetID)
-	// TS 29.244 §8.2.131 places a spare octet before the DNS labels.
-	setIE := ie.NewSMFSetID(setID)
-	setIE.Payload = append([]byte{0}, setIE.Payload...)
-	setIE.SetLength()
-	// TS 29.244 5.22.3 (1): each SMF advertises MPAS and the common SMF Set ID.
-	return []*ie.IE{ie.NewCPFunctionFeatures(cpFeatureMPAS), setIE}
+	return []*ie.IE{ie.NewCPFunctionFeatures(0)}
 }
 
 func nodeIDFromIE(nodeIDIE *ie.IE) (pfcptype.NodeID, error) {

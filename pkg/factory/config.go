@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -371,17 +372,19 @@ type PFCP struct {
 	ExternalAddr string `yaml:"externalAddr,omitempty" valid:"host,required"`
 	NodeID       string `yaml:"nodeID,omitempty" valid:"host,required"`
 	// SMFSetID enables N4 takeover between members using a shared context store.
-	SMFSetID string `yaml:"smfSetId,omitempty" valid:"optional"`
-	// An omitted association mode preserves the existing MPAS behavior.
-	AssociationMode   string           `yaml:"associationMode,omitempty"`
-	SSETStandby       bool             `yaml:"ssetStandby,omitempty"`
-	SSETPeerAddresses []string         `yaml:"ssetPeerAddresses,omitempty"`
-	ActiveSetLease    bool             `yaml:"activeSetLease,omitempty"`
-	ActiveSetTimers   *ActiveSetTimers `yaml:"activeSetTimers,omitempty" valid:"-"`
+	SMFSetID        string           `yaml:"smfSetId,omitempty" valid:"optional"`
+	AssociationMode string           `yaml:"associationMode,omitempty"`
+	ActiveSetLease  bool             `yaml:"activeSetLease,omitempty"`
+	ActiveSetTimers *ActiveSetTimers `yaml:"activeSetTimers,omitempty" valid:"-"`
 	// EagerTakeover restores the previous active SMF's sessions right after promotion.
 	EagerTakeover *EagerTakeover `yaml:"eagerTakeover,omitempty" valid:"-"`
 	// SharedN4VIPInterface is the interface where the VIP owner installs ListenAddr.
 	SharedN4VIPInterface string `yaml:"sharedN4VIPInterface,omitempty"`
+	// N4VIPAgent installs the shared N4 VIP for the elected member.
+	N4VIPAgent *N4VIPAgent `yaml:"n4VIPAgent,omitempty" valid:"-"`
+	// ActiveSetEndpointSlice makes the active member publish itself as the sole
+	// endpoint of a selectorless SBI Service.
+	ActiveSetEndpointSlice *ActiveSetEndpointSlice `yaml:"activeSetEndpointSlice,omitempty" valid:"-"`
 	// TakeoverEnterpriseID enables recovery after an uncertain fenced N4 send.
 	TakeoverEnterpriseID          uint16 `yaml:"takeoverEnterpriseId,omitempty" valid:"optional"`
 	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
@@ -403,6 +406,27 @@ type EagerTakeover struct {
 	Enabled bool `yaml:"enabled"`
 	// Concurrency bounds simultaneous takeovers; zero selects the default.
 	Concurrency int `yaml:"concurrency,omitempty"`
+}
+
+// N4VIPAgent configures the pod-local agent that owns the shared N4 VIP.
+type N4VIPAgent struct {
+	// Socket is the agent's Unix socket in a volume shared by both containers.
+	Socket string `yaml:"socket"`
+}
+
+// ActiveSetEndpointSlice names the selectorless SBI Service and the
+// EndpointSlice the active member writes. Name defaults to "<service>-active".
+type ActiveSetEndpointSlice struct {
+	Service string `yaml:"service"`
+	Name    string `yaml:"name,omitempty"`
+}
+
+// SliceName returns the EndpointSlice name.
+func (e *ActiveSetEndpointSlice) SliceName() string {
+	if e.Name != "" {
+		return e.Name
+	}
+	return e.Service + "-active"
 }
 
 const (
@@ -502,35 +526,36 @@ func (p *PFCP) validate() (bool, error) {
 		}
 	}
 	if p.SharedN4VIPInterface != "" {
-		if !p.ActiveSetLease || len(p.SSETPeerAddresses) != 0 {
-			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires activeSetLease without alternative SMF addresses")
-		}
 		ip := net.ParseIP(p.ListenAddr)
 		if ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
 			!ip.Equal(net.ParseIP(p.ExternalAddr)) {
 			return false, fmt.Errorf("pfcp.sharedN4VIPInterface requires the same IPv4 VIP in listenAddr and externalAddr")
 		}
 	}
-	if p.ActiveSetLease && (!p.UsesSSET() || p.SSETStandby) {
-		return false, fmt.Errorf("pfcp.activeSetLease requires associationMode: sset with no static ssetStandby role")
+	if a := p.N4VIPAgent; a != nil {
+		if !filepath.IsAbs(a.Socket) {
+			return false, fmt.Errorf("pfcp.n4VIPAgent.socket must be an absolute path")
+		}
+	}
+	if e := p.ActiveSetEndpointSlice; e != nil {
+		if !p.ActiveSetLease || !govalidator.IsDNSName(e.Service) || !govalidator.IsDNSName(e.SliceName()) ||
+			len(e.SliceName()) > 253 {
+			return false, fmt.Errorf("pfcp.activeSetEndpointSlice requires activeSetLease and DNS names for service and name")
+		}
 	}
 	switch p.AssociationMode {
-	case "", "mpas":
-		if p.SSETStandby || len(p.SSETPeerAddresses) != 0 {
-			return false, fmt.Errorf("pfcp.ssetStandby and pfcp.ssetPeerAddresses require associationMode: sset")
+	case "":
+		if p.ActiveSetLease || p.SMFSetID != "" || p.SharedN4VIPInterface != "" ||
+			p.N4VIPAgent != nil || p.ActiveSetEndpointSlice != nil || p.TakeoverEnterpriseID != 0 {
+			return false, fmt.Errorf("PFCP active-backup settings require associationMode: sset")
 		}
 	case "sset":
-		if p.SMFSetID == "" {
-			return false, fmt.Errorf("pfcp.associationMode: sset requires pfcp.smfSetId")
-		}
-		for _, address := range p.SSETPeerAddresses {
-			ip := net.ParseIP(address)
-			if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
-				return false, fmt.Errorf("invalid pfcp.ssetPeerAddresses IP address %q", address)
-			}
+		if p.SMFSetID == "" || !p.ActiveSetLease || p.SharedN4VIPInterface == "" ||
+			p.N4VIPAgent == nil || p.ActiveSetEndpointSlice == nil || p.TakeoverEnterpriseID == 0 {
+			return false, fmt.Errorf("pfcp.associationMode: sset requires a Set ID, Lease, shared N4 VIP agent, SBI EndpointSlice and takeover enterprise ID")
 		}
 	default:
-		return false, fmt.Errorf("pfcp.associationMode must be mpas or sset")
+		return false, fmt.Errorf("pfcp.associationMode must be empty or sset")
 	}
 	if p.TakeoverEnterpriseID == 10415 || (p.TakeoverEnterpriseID != 0 && p.SMFSetID == "") {
 		return false, fmt.Errorf("pfcp.takeoverEnterpriseId requires a non-3GPP enterprise ID and pfcp.smfSetId")

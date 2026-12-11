@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"net"
 	"time"
 
@@ -23,22 +22,6 @@ func hasN4VIP(interfaceName, address string) bool {
 	for _, addr := range addrs {
 		if ip, ok := addr.(*net.IPNet); ok && ip.IP.Equal(target) {
 			return true
-		}
-	}
-	return false
-}
-
-func waitForN4VIP(ctx context.Context, interfaceName, address string) bool {
-	ticker := time.NewTicker(n4VIPCheckInterval)
-	defer ticker.Stop()
-	for ctx.Err() == nil {
-		if hasN4VIP(interfaceName, address) {
-			return ctx.Err() == nil
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-ticker.C:
 		}
 	}
 	return false

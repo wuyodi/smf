@@ -171,14 +171,10 @@ func (p *Processor) setupPfcpAssociation(
 		IP:   upf.NodeID.ResolveNodeIdToIp(),
 		Port: pfcpPeerPort,
 	}
-	var sset, standby bool
+	var sset bool
 	if p.ProcessorSmf != nil && p.Config() != nil && p.Config().Configuration != nil {
 		config := p.Config().Configuration.PFCP
 		sset = config.UsesSSET()
-		standby = sset && config.SSETStandby
-	}
-	if standby {
-		return p.joinSharedAssociation(ctx, upf, addr, client)
 	}
 	if p.usesActiveSetLease() {
 		// A promoted member must distinguish an absent association from a
