@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -39,8 +40,9 @@ type ServerSmf interface {
 type Server struct {
 	ServerSmf
 
-	httpServer *http.Server
-	router     *gin.Engine
+	httpServer    *http.Server
+	router        *gin.Engine
+	releaseReplay *releaseReplayCache
 }
 
 func NewServer(smf ServerSmf, tlsKeyLogPath string) (*Server, error) {
@@ -54,7 +56,13 @@ func NewServer(smf ServerSmf, tlsKeyLogPath string) (*Server, error) {
 	// allocate id for each upf
 	smf_context.AllocateUPFID()
 	smf_context.InitSMFUERouting(factory.UERoutingConfig)
+	if err := smf_context.InitializeSMFHA(); err != nil {
+		return nil, err
+	}
 
+	if os.Getenv("SMF_HA_RELEASE_REPLAY") == "1" {
+		s.releaseReplay = newReleaseReplayCache()
+	}
 	s.router = newRouter(s)
 
 	bindAddr := fmt.Sprintf("%s:%d", s.Context().BindingIPv4, s.Context().SBIPort)
@@ -73,6 +81,11 @@ func newRouter(s *Server) *gin.Engine {
 	router := logger_util.NewGinWithLogrus(logger.GinLog)
 
 	router.Use(metrics.InboundMetrics())
+	router.Use(func(c *gin.Context) {
+		end := smf_context.SMFHAActivity()
+		defer end()
+		c.Next()
+	})
 	smfCallbackGroup := router.Group(factory.SmfCallbackUriPrefix)
 	smfCallbackRoutes := s.getCallbackRoutes()
 	smfCallbackAuthCheck := util_oauth.NewRouterAuthorizationCheck(models.Nrf_NFMgmt_ServiceName("nsmf-callback"))

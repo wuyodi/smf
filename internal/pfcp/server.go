@@ -72,6 +72,10 @@ type PfcpServer struct {
 	dispatchMu      sync.RWMutex
 	dispatch        func(message.Message, *net.UDPAddr)
 	dispatchWorkers int
+	drainMu         sync.Mutex
+	draining        bool
+	activeDispatch  int
+	drained         chan struct{}
 
 	associationMu    sync.RWMutex
 	associationState AssociationStateManager
@@ -98,6 +102,7 @@ func NewPfcpServer(smf smfIface, addr string) *PfcpServer {
 		txCh:            make(chan TransmitMessage, txDispChLen),
 		dispCh:          make(chan RcvPfcpMsg, txDispChLen),
 		stopCh:          make(chan struct{}),
+		drained:         make(chan struct{}),
 		seqAlloc:        NewSeqAllocator(),
 		retransTimeout:  retransTimeout,
 		maxRetrans:      maxRetrans,
@@ -113,6 +118,23 @@ func NewPfcpServer(smf smfIface, addr string) *PfcpServer {
 
 func (s *PfcpServer) RecoveryTime() time.Time {
 	return s.recoveryTime
+}
+
+func (s *PfcpServer) SetRecoveryTime(t time.Time) error {
+	if t.IsZero() || s.conn != nil {
+		return fmt.Errorf("recovery time must be configured before PFCP starts")
+	}
+	s.recoveryTime = t
+	return nil
+}
+
+// SetSequenceAllocator is only valid before Run starts any workers.
+func (s *PfcpServer) SetSequenceAllocator(allocator *SeqAllocator) error {
+	if allocator == nil || s.conn != nil {
+		return fmt.Errorf("sequence allocator must be configured before PFCP starts")
+	}
+	s.seqAlloc = allocator
+	return nil
 }
 
 func (s *PfcpServer) Listen() error {
@@ -164,6 +186,48 @@ func (s *PfcpServer) Run(wg *sync.WaitGroup) (err error) {
 	}
 	s.log.Infoln("PFCP server started")
 	return nil
+}
+
+// Drain stops admission of new handlers but keeps UDP and transactions alive
+// until already claimed handlers finish. The caller must still call Stop.
+func (s *PfcpServer) Drain(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("PFCP drain requires a context")
+	}
+	s.drainMu.Lock()
+	if !s.draining {
+		s.draining = true
+		if s.activeDispatch == 0 {
+			close(s.drained)
+		}
+	}
+	done := s.drained
+	s.drainMu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *PfcpServer) beginDispatch() bool {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+	if s.draining {
+		return false
+	}
+	s.activeDispatch++
+	return true
+}
+
+func (s *PfcpServer) endDispatch() {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+	s.activeDispatch--
+	if s.draining && s.activeDispatch == 0 {
+		close(s.drained)
+	}
 }
 
 func (s *PfcpServer) Stop() {
@@ -470,9 +534,9 @@ func (s *PfcpServer) sendRspTo(msg message.Message, addr *net.UDPAddr) error {
 		return fmt.Errorf("PFCP response transaction for %v sequence %#x was not found", addr, msg.Sequence())
 	}
 	if err := rx.send(msg); err != nil {
-		// A failed local write must not leave a cached response behind. The UPF
-		// can retransmit the request and receive a freshly handled response.
-		rx.stop()
+		// Retain a completed Session Report for retransmission; association
+		// operations still commit only after a successful response write.
+		rx.abortUnanswered()
 		return err
 	}
 	return nil

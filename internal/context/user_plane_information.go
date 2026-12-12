@@ -167,19 +167,10 @@ func NewUserPlaneInformation(upTopology *factory.UserPlaneInformation) (*UserPla
 							}
 						}
 					}
-					for _, pool := range ueIPPools {
-						if pool.pool.Min() != pool.pool.Max() {
-							if err := pool.pool.Reserve(pool.pool.Min(), pool.pool.Min()); err != nil {
-								logger.InitLog.Errorf("Remove network address failed for %s: %s", pool.ueSubNet.String(), err)
-							}
-							if err := pool.pool.Reserve(pool.pool.Max(), pool.pool.Max()); err != nil {
-								logger.InitLog.Errorf("Remove network address failed for %s: %s", pool.ueSubNet.String(), err)
-							}
-						}
-						logger.InitLog.Debugf("%d-%s %s %s",
-							snssaiInfo.SNssai.Sst, snssaiInfo.SNssai.Sd,
-							dnnInfoConfig.Dnn, pool.dump())
+					if err := reserveDynamicPoolBounds(ueIPPools); err != nil {
+						return nil, err
 					}
+
 					snssaiInfo.DnnList = append(snssaiInfo.DnnList, &DnnUPFInfoItem{
 						Dnn:             dnnInfoConfig.Dnn,
 						DnaiList:        dnnInfoConfig.DnaiList,
@@ -249,11 +240,13 @@ func (upi *UserPlaneInformation) UpNodesToConfiguration() map[string]*factory.UP
 		default:
 			u.Type = "Unknown"
 		}
-		nodeIDtoIp := upNode.NodeID.ResolveNodeIdToIp()
-		if nodeIDtoIp != nil {
+		if upNode.NodeID.NodeIdType == pfcptype.NodeIdTypeFqdn {
+			u.NodeID = upNode.NodeID.FQDN
+		} else if nodeIDtoIp := upNode.NodeID.ResolveNodeIdToIp(); nodeIDtoIp != nil {
 			u.NodeID = nodeIDtoIp.String()
 		}
 		if upNode.UPF != nil {
+			u.Addr = upNode.UPF.Addr
 			if upNode.UPF.SNssaiInfos != nil {
 				FsNssaiInfoList := make([]*factory.SnssaiUpfInfoItem, 0)
 				for _, sNssaiInfo := range upNode.UPF.SNssaiInfos {
@@ -272,9 +265,11 @@ func (upi *UserPlaneInformation) UpNodesToConfiguration() map[string]*factory.UP
 							})
 						} // for static pool
 						FDnnUpfInfoList = append(FDnnUpfInfoList, &factory.DnnUpfInfoItem{
-							Dnn:         dnnInfo.Dnn,
-							Pools:       FUEIPPools,
-							StaticPools: FStaticUEIPPools,
+							DnaiList:        dnnInfo.DnaiList,
+							PduSessionTypes: dnnInfo.PduSessionTypes,
+							Dnn:             dnnInfo.Dnn,
+							Pools:           FUEIPPools,
+							StaticPools:     FStaticUEIPPools,
 						})
 					} // for dnnInfo
 					Fsnssai := &factory.SnssaiUpfInfoItem{
@@ -330,32 +325,11 @@ func (upi *UserPlaneInformation) UpNodesToConfiguration() map[string]*factory.UP
 
 func (upi *UserPlaneInformation) LinksToConfiguration() []*factory.UPLink {
 	links := make([]*factory.UPLink, 0)
-	source, err := upi.selectUPPathSource()
-	if err != nil {
-		logger.InitLog.Errorf("AN Node not found\n")
-	} else {
-		visited := make(map[*UPNode]bool)
-		queue := make([]*UPNode, 0)
-		queue = append(queue, source)
-		for {
-			node := queue[0]
-			queue = queue[1:]
-			visited[node] = true
-			for _, link := range node.Links {
-				if !visited[link] {
-					queue = append(queue, link)
-					nodeIpStr := node.NodeID.ResolveNodeIdToIp().String()
-					ipStr := link.NodeID.ResolveNodeIdToIp().String()
-					linkA := upi.UPFIPToName[nodeIpStr]
-					linkB := upi.UPFIPToName[ipStr]
-					links = append(links, &factory.UPLink{
-						A: linkA,
-						B: linkB,
-					})
-				}
-			}
-			if len(queue) == 0 {
-				break
+	// Node names preserve AN links even when the AN has no NodeID, and retain disconnected components.
+	for name, node := range upi.UPNodes {
+		for _, peer := range node.Links {
+			if name < peer.Name {
+				links = append(links, &factory.UPLink{A: name, B: peer.Name})
 			}
 		}
 	}
@@ -441,6 +415,7 @@ func (upi *UserPlaneInformation) UpNodesFromConfiguration(upTopology *factory.Us
 
 			upNode.UPF = NewUPF(&upNode.NodeID, node.InterfaceUpfInfoList)
 			createdUPFs = append(createdUPFs, upNode.UPF)
+			upNode.UPF.Addr = node.Addr
 			snssaiInfos := make([]*SnssaiUPFInfo, 0)
 			for _, snssaiInfoConfig := range node.SNssaiInfos {
 				snssaiInfo := &SnssaiUPFInfo{
@@ -480,6 +455,10 @@ func (upi *UserPlaneInformation) UpNodesFromConfiguration(upTopology *factory.Us
 								}
 							}
 						}
+					}
+					if err := reserveDynamicPoolBounds(ueIPPools); err != nil {
+						cleanupCreatedUPFs()
+						return err
 					}
 					snssaiInfo.DnnList = append(snssaiInfo.DnnList, &DnnUPFInfoItem{
 						Dnn:             dnnInfoConfig.Dnn,
@@ -945,6 +924,9 @@ func (upi *UserPlaneInformation) SelectUPFAndAllocUEIP(selection *UPFSelectionPa
 	UPFList = upi.sortUPFListByName(UPFList)
 	sortedUPFList := createUPFListForSelection(UPFList)
 	for _, upf := range sortedUPFList {
+		if upf.UPF.IsDraining() || upf.UPF.IsRetired() {
+			continue
+		}
 		logger.CtxLog.Debugf("check start UPF: %s",
 			upi.GetUPFNameByIp(upf.NodeID.ResolveNodeIdToIp().String()))
 		if err = upf.UPF.IsAvailable(); err != nil {
@@ -1056,6 +1038,23 @@ func findPoolByAddr(upf *UPNode, addr net.IP, static bool) *UeIPPool {
 					}
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// Static pools may intentionally contain boundary addresses; dynamic pools must
+// use the same exclusions on live addition and checkpoint reconstruction.
+func reserveDynamicPoolBounds(pools []*UeIPPool) error {
+	for _, p := range pools {
+		if p.pool.Min() == p.pool.Max() {
+			continue
+		}
+		if err := p.pool.Reserve(p.pool.Min(), p.pool.Min()); err != nil {
+			return err
+		}
+		if err := p.pool.Reserve(p.pool.Max(), p.pool.Max()); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -192,6 +192,9 @@ func (dfp *UEDefaultPaths) SelectUPFAndAllocUEIPForULCL(upi *UserPlaneInformatio
 	for _, upfName := range sortedUPFList {
 		logger.CtxLog.Debugf("check start UPF: %s", upfName)
 		upf := upi.UPFs[upfName]
+		if upf.UPF.IsDraining() || upf.UPF.IsRetired() {
+			continue
+		}
 
 		pools, useStaticIPPool := getUEIPPool(upf, selection)
 		if len(pools) == 0 {

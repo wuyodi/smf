@@ -5,9 +5,9 @@ import (
 	"math"
 	"net"
 
+	"github.com/free5gc/smf/internal/idgenerator"
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/pkg/factory"
-	"github.com/free5gc/util/idgenerator"
 )
 
 type UEPreConfigPaths struct {

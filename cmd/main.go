@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"os"
 	"os/signal"
@@ -12,7 +13,9 @@ import (
 
 	"github.com/urfave/cli/v2"
 
+	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/pfcp"
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/smf/pkg/service"
 	"github.com/free5gc/smf/pkg/utils"
@@ -55,6 +58,7 @@ func main() {
 
 	if err := app.Run(os.Args); err != nil {
 		logger.MainLog.Errorf("SMF Run error: %v\n", err)
+		os.Exit(1)
 	}
 }
 
@@ -89,7 +93,33 @@ func action(cliCtx *cli.Context) error {
 	}
 	factory.UERoutingConfig = ueRoutingCfg
 
-	pfcpStart, pfcpTerminate := utils.InitPFCPFunc(ctx)
+	var sequences *pfcp.SeqAllocator
+	if dir := os.Getenv("SMF_HA_STATE_DIR"); dir != "" {
+		_, err := smf_context.AcquireSMFHAOwner(ctx, dir)
+		if err != nil {
+			if err == context.Canceled {
+				logger.MainLog.Info("SMF HA standby stopped while waiting for ownership")
+				return nil
+			}
+			return err
+		}
+		sequenceDir := filepath.Join(dir, "pfcp")
+		if configured := os.Getenv("SMF_PFCP_SEQUENCE_DIR"); configured != "" && configured != sequenceDir {
+			return fmt.Errorf("SMF HA must use its own durable PFCP sequence directory")
+		}
+		if err := os.Setenv("SMF_PFCP_SEQUENCE_DIR", sequenceDir); err != nil {
+			return err
+		}
+	}
+	if dir := os.Getenv("SMF_PFCP_SEQUENCE_DIR"); dir != "" {
+		sequences, err = pfcp.OpenDurableSeqAllocator(dir)
+		if err != nil {
+			cancel()
+			return err
+		}
+		defer sequences.Close()
+	}
+	pfcpStart, pfcpTerminate := utils.InitPFCPFunc(ctx, sequences)
 	smf, err := service.NewApp(ctx, cfg, tlsKeyLogPath, pfcpStart, pfcpTerminate)
 	if err != nil {
 		sigCh <- nil

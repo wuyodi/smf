@@ -310,10 +310,8 @@ func (rx *RxTransaction) finishHandling() {
 	rx.resetTimerLocked()
 }
 
-// abortUnansweredAfterDispatchPanic removes a request whose dispatch path
-// panicked before caching a response. A cached response remains available for
-// duplicate requests even if later after-response work panics.
-func (rx *RxTransaction) abortUnansweredAfterDispatchPanic() bool {
+// abortUnanswered removes a failed request only if no replay response exists.
+func (rx *RxTransaction) abortUnanswered() bool {
 	shouldDelete := false
 	func() {
 		rx.mu.Lock()
@@ -346,13 +344,19 @@ func (rx *RxTransaction) send(response message.Message) error {
 	// Keep the transaction claimed while the write is in progress. The main
 	// loop cannot process a duplicate request concurrently, and holding this
 	// lock prevents a timer or Stop from retiring the transaction mid-write.
-	if _, err := rx.server.conn.WriteToUDP(packet, rx.destAddr); err != nil {
-		return fmt.Errorf("send PFCP response transaction %q: %w", rx.id, err)
+	_, writeErr := rx.server.conn.WriteToUDP(packet, rx.destAddr)
+	// Session Report procedures already applied usage/paging effects before
+	// producing this response. A failed write must not run them again.
+	if writeErr != nil && response.MessageType() != message.MsgTypeSessionReportResponse {
+		return fmt.Errorf("send PFCP response transaction %q: %w", rx.id, writeErr)
 	}
 	rx.rsp = response
 	rx.msgBuf = packet
 	rx.handling = false
 	rx.resetTimerLocked()
+	if writeErr != nil {
+		return fmt.Errorf("send PFCP response transaction %q: %w", rx.id, writeErr)
+	}
 	return nil
 }
 

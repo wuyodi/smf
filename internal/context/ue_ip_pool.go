@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 
 	"github.com/free5gc/smf/internal/context/pool"
 	"github.com/free5gc/smf/internal/logger"
@@ -13,8 +14,9 @@ import (
 
 // UeIPPool represent IPv4 address pool for UE
 type UeIPPool struct {
-	ueSubNet *net.IPNet
-	pool     *pool.LazyReusePool
+	ueSubNet  *net.IPNet
+	pool      *pool.LazyReusePool
+	allocated atomic.Int64
 }
 
 func NewUEIPPool(factoryPool *factory.UEIPPool) *UeIPPool {
@@ -47,6 +49,11 @@ func (ueIPPool *UeIPPool) Allocate(request net.IP) net.IP {
 	var allocVal int
 	var ok bool
 	if request != nil {
+		request = request.To4()
+		if request == nil {
+			logger.CtxLog.Warn("UE IP pool requires an IPv4 address")
+			return nil
+		}
 		allocVal = int(binary.BigEndian.Uint32(request))
 		ok = ueIPPool.pool.Use(allocVal)
 		if !ok {
@@ -64,6 +71,7 @@ func (ueIPPool *UeIPPool) Allocate(request net.IP) net.IP {
 	}
 
 RETURNIP:
+	ueIPPool.allocated.Add(1)
 	retIP := uint32ToIP(uint32(allocVal))
 	logger.CtxLog.Infof("Allocated UE IP address: %s", retIP)
 	return retIP
@@ -89,8 +97,16 @@ func uint32ToIP(intval uint32) net.IP {
 }
 
 func (ueIPPool *UeIPPool) Release(addr net.IP) {
+	addr = addr.To4()
+	if addr == nil {
+		logger.CtxLog.Warn("cannot release a non-IPv4 UE address")
+		return
+	}
 	addrVal := binary.BigEndian.Uint32(addr)
 	res := ueIPPool.pool.Free(int(addrVal))
+	if res {
+		ueIPPool.allocated.Add(-1)
+	}
 	if !res {
 		logger.CtxLog.Warnf("failed to release UE Address: %s", addr)
 	}
@@ -134,8 +150,11 @@ func isOverlap(pools []*UeIPPool) bool {
 }
 
 func calcAddrRange(ipNet *net.IPNet) (minAddr, maxAddr uint32, err error) {
+	if ipNet == nil || ipNet.IP.To4() == nil || len(ipNet.Mask) != net.IPv4len {
+		return 0, 0, errors.New("UE IP pool requires an IPv4 CIDR")
+	}
 	maskVal := binary.BigEndian.Uint32(ipNet.Mask)
-	baseIPVal := binary.BigEndian.Uint32(ipNet.IP)
+	baseIPVal := binary.BigEndian.Uint32(ipNet.IP.To4())
 	// move removing network and broadcast address later
 	minAddr = (baseIPVal & maskVal)
 	maxAddr = (baseIPVal | ^maskVal)

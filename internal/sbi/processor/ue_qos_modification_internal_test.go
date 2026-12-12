@@ -174,6 +174,7 @@ func newUEQosModTestSession(t *testing.T, pfcpClient ActivePFCPClient) (*Process
 	sm.SMPolicyID = "smpolicy-259"
 	sm.SelectedPCFProfile = models.Nrf_NFDisc_NFProfile{NfServices: []models.Nrf_NFDisc_NFService{{
 		ServiceName: models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, ApiPrefix: pcf.URL,
+		Scheme: models.UriScheme_HTTP, NfServiceStatus: models.Nrf_NFMgmt_NFServiceStatus_REGISTERED,
 	}}}
 	require.NoError(t, sm.AllocUeIP())
 	require.NoError(t, sm.SelectDefaultDataPath())

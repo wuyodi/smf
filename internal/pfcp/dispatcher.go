@@ -89,7 +89,7 @@ func (s *PfcpServer) dispatchIteration() (stopped bool) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if received != nil && received.Rx != nil {
-				received.Rx.abortUnansweredAfterDispatchPanic()
+				received.Rx.abortUnanswered()
 			}
 			s.log.Errorf("panic in PFCP dispatcher infrastructure: %v\n%s", recovered, debug.Stack())
 			stopped = false
@@ -134,6 +134,19 @@ func (s *PfcpServer) dispatchReceived(received RcvPfcpMsg) {
 		}
 		return
 	}
+	if !s.beginDispatch() {
+		if _, heartbeat := received.Msg.(*message.HeartbeatRequest); heartbeat {
+			// Transport liveness must survive while business handlers drain.
+			dispatch = s.Dispatch
+		} else {
+			if received.Rx != nil {
+				received.Rx.stop()
+			}
+			return
+		}
+	} else {
+		defer s.endDispatch()
+	}
 	if received.Rx == nil || !received.Rx.beginHandling() {
 		s.log.Debugf("dropping stale queued PFCP request %s sequence %#x from %v",
 			received.Msg.MessageTypeName(), received.Msg.Sequence(), &received.RemoteAddr)
@@ -146,7 +159,7 @@ func (s *PfcpServer) dispatchReceived(received RcvPfcpMsg) {
 	defer received.Rx.finishHandling()
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			aborted := received.Rx.abortUnansweredAfterDispatchPanic()
+			aborted := received.Rx.abortUnanswered()
 			s.log.Errorf(
 				"panic handling PFCP %s sequence %#x from %v (unanswered transaction aborted=%t): %v\n%s",
 				received.Msg.MessageTypeName(), received.Msg.Sequence(), &received.RemoteAddr,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"time"
 
 	"github.com/wmnsk/go-pfcp/message"
@@ -46,10 +47,20 @@ func (p *Processor) ToBeAssociatedWithUPF(smfPfcpContext context.Context, upf *s
 	defer upf.EndAssociationLifecycle()
 
 	upfStr := formatUPF(upf)
+	var restore []*smf_context.SMContext
+	var recoveryDone func()
+	defer func() {
+		if upf.IsRetired() && recoveryDone != nil {
+			recoveryDone()
+		}
+	}()
 	for {
+		if upf.IsRetired() {
+			return
+		}
 		select {
 		case <-smfPfcpContext.Done():
-			upf.CancelAssociation()
+			upf.LocalAssociationShutdown()
 			logger.MainLog.Infoln("Canceled SMF PFCP context")
 			return
 		default:
@@ -59,17 +70,51 @@ func (p *Processor) ToBeAssociatedWithUPF(smfPfcpContext context.Context, upf *s
 		if !established {
 			return
 		}
+		if upf.IsRetired() {
+			upf.CancelAssociation()
+			return
+		}
+		if len(restore) != 0 {
+			if err := p.restoreUPFSessions(associationContext, upf, restore); err != nil {
+				logger.MainLog.Errorf("HA UPF restoration failed: %v", err)
+				p.releaseAllResourcesOfUPF(upf, upfStr)
+				upf.CancelAssociation()
+				restore = nil
+				continue
+			}
+			restore = nil
+		}
+		if recoveryDone != nil {
+			recoveryDone()
+			recoveryDone = nil
+		}
 		if smf_context.GetSelf().PfcpHeartbeatInterval == 0 {
 			p.waitForAssociationCancellation(smfPfcpContext, associationContext, upfStr)
 		} else if err := p.keepHeartbeatTo(associationContext, upf, upfStr); err != nil {
 			logger.MainLog.Errorf("PFCP Heartbeat error: %v", err)
 		}
 
+		// A local HA owner exit leaves the live UPF sessions for its standby.
+		if _, enabled := smf_context.SMFHARecoveryTime(); enabled && smfPfcpContext.Err() != nil {
+			upf.LocalAssociationShutdown()
+			logger.MainLog.Info("SMF HA stopping local association monitor; retaining UPF sessions")
+			return
+		}
+
 		// Heartbeat loss, a changed Recovery Time Stamp, or external
 		// association cancellation invalidates every PFCP session on this UPF.
-		p.releaseAllResourcesOfUPF(upf, upfStr)
+		if os.Getenv("SMF_HA_RESTORE_UPF") == "1" && smfPfcpContext.Err() == nil {
+			// A new peer epoch is not a stable checkpoint until every retained rule is restored.
+			if recoveryDone == nil {
+				recoveryDone = smf_context.SMFHAActivity()
+			}
+			restore = upf.CollectAssociationReleasePDUSessions()
+			logger.MainLog.Infof("HA UPF retaining %d sessions for restoration", len(restore))
+		} else {
+			p.releaseAllResourcesOfUPF(upf, upfStr)
+		}
 		if smfPfcpContext.Err() != nil {
-			upf.CancelAssociation()
+			upf.LocalAssociationShutdown()
 			logger.MainLog.Infoln("Canceled SMF PFCP context")
 			return
 		}
@@ -97,8 +142,13 @@ func (p *Processor) ensureSetupPfcpAssociation(
 	retryInterval := smf_context.GetSelf().AssocFailRetryInterval
 
 	if parentContext.Err() != nil {
-		upf.CancelAssociation()
+		upf.LocalAssociationShutdown()
 		return nil, false
+	}
+	if smf_context.SMFHAHasRestoredSessions() {
+		if existing, err := upf.AssociationContext(); err == nil && existing.Err() == nil {
+			return existing, true
+		}
 	}
 	if !upf.BeginAssociationSetup() {
 		// Another lifecycle owner is already setting up, monitoring, or releasing
@@ -110,6 +160,9 @@ func (p *Processor) ensureSetupPfcpAssociation(
 	// SettingUp association back into Down.
 	defer upf.FailAssociationSetup()
 	for {
+		if upf.IsRetired() {
+			return nil, false
+		}
 		if err := p.setupPfcpAssociation(parentContext, upf, upfStr); err == nil {
 			if parentContext.Err() != nil {
 				return nil, false
@@ -150,6 +203,8 @@ func (p *Processor) setupPfcpAssociation(
 	upf *smf_context.UPF,
 	upfStr string,
 ) error {
+	end := smf_context.SMFHAActivity()
+	defer end()
 	logger.MainLog.Infof("Sending PFCP Association Request to UPF%s", upfStr)
 
 	client := p.getActivePFCPClient()
@@ -277,6 +332,8 @@ func cancelUPFAssociation(upf *smf_context.UPF) {
 }
 
 func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string) {
+	end := smf_context.SMFHAActivity()
+	defer end()
 	logger.MainLog.Infof("Release all resources of UPF %s", upfStr)
 	invalidated := upf.InvalidatePFCPSessions()
 	if invalidated != 0 {

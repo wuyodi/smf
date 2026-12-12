@@ -645,7 +645,7 @@ func (c *SMContext) CreatePccRuleDataPath(pccRule *PCCRule,
 		},
 		Dnai: targetRoute.Dnai,
 	}
-	createdUpPath := GetUserPlaneInformation().GetDefaultUserPlanePathByDNN(param)
+	createdUpPath := c.policyUPPath(param)
 	createdDataPath := GenerateDataPath(createdUpPath)
 	if createdDataPath == nil {
 		return fmt.Errorf("fail to create data path for pcc rule[%s]", pccRule.PccRuleId)
@@ -699,7 +699,7 @@ func (c *SMContext) CreateDcPccRuleDataPathOnDcTunnel(pccRule *PCCRule,
 		},
 		Dnai: targetRoute.Dnai,
 	}
-	createdUpPath := GetUserPlaneInformation().GetDefaultUserPlanePathByDNN(param)
+	createdUpPath := c.policyUPPath(param)
 	createdDataPath := GenerateDataPath(createdUpPath)
 	if createdDataPath == nil {
 		return fmt.Errorf("fail to create data path on DCTunnel for pcc rule[%s]", pccRule.PccRuleId)
@@ -736,4 +736,13 @@ func (c *SMContext) CreateDcPccRuleDataPathOnDcTunnel(pccRule *PCCRule,
 	}
 
 	return nil
+}
+
+// Default policy rules belong to the PSA that allocated this session's address.
+// Explicit DNAI steering and ULCL continue to use their topology selection.
+func (c *SMContext) policyUPPath(param *UPFSelectionParams) UPPath {
+	if c.SelectedUPF != nil && param.Dnai == "" && !GetSelf().ULCLSupport {
+		return GetUserPlaneInformation().GetDefaultUserPlanePathByDNNAndUPF(param, c.SelectedUPF)
+	}
+	return GetUserPlaneInformation().GetDefaultUserPlanePathByDNN(param)
 }

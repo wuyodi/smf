@@ -353,11 +353,12 @@ func (t *Tls) validate() (bool, error) {
 }
 
 type PFCP struct {
-	ListenAddr                    string `yaml:"listenAddr,omitempty" valid:"host,required"`
-	ExternalAddr                  string `yaml:"externalAddr,omitempty" valid:"host,required"`
-	NodeID                        string `yaml:"nodeID,omitempty" valid:"host,required"`
-	DispatchWorkerCount           uint16 `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
-	AssociationReleaseWorkerCount uint16 `yaml:"associationReleaseWorkerCount,omitempty" valid:"optional"`
+	RetransTimeout                time.Duration `yaml:"retransTimeout,omitempty" valid:"type(time.Duration),optional"`
+	ListenAddr                    string        `yaml:"listenAddr,omitempty" valid:"host,required"`
+	ExternalAddr                  string        `yaml:"externalAddr,omitempty" valid:"host,required"`
+	NodeID                        string        `yaml:"nodeID,omitempty" valid:"host,required"`
+	DispatchWorkerCount           uint16        `yaml:"dispatchWorkerCount,omitempty" valid:"optional"`
+	AssociationReleaseWorkerCount uint16        `yaml:"associationReleaseWorkerCount,omitempty" valid:"optional"`
 	// interval at which PFCP Association Setup error messages are output.
 	AssocFailAlertInterval time.Duration `yaml:"assocFailAlertInterval,omitempty" valid:"type(time.Duration),optional"`
 	AssocFailRetryInterval time.Duration `yaml:"assocFailRetryInterval,omitempty" valid:"type(time.Duration),optional"`
@@ -373,10 +374,22 @@ const (
 	PfcpMaximumAssociationReleaseWorkers = 64
 )
 
-// GetPfcpRetransTimer returns the transport defaults used for PFCP requests.
-// Keeping the values behind Config allows a future configuration field to be
-// added without coupling the PFCP transaction implementation to constants.
+// GetPfcpReportReplayWindow keeps fast outbound heartbeat/retry tuning from
+// shortening inbound report protection below the default 12-second window.
+// Peers with longer retry horizons require a corresponding retention policy.
+func (c *Config) GetPfcpReportReplayWindow() time.Duration {
+	timeout, retries := c.GetPfcpRetransTimer()
+	return max(timeout*time.Duration(int(retries)+1), PfcpDefaultRetransTimeout*time.Duration(int(PfcpDefaultMaxRetrans)+1))
+}
+
+// GetPfcpRetransTimer preserves the default unless a bounded timeout is configured.
 func (c *Config) GetPfcpRetransTimer() (time.Duration, uint8) {
+	if c != nil && c.Configuration != nil && c.Configuration.PFCP != nil {
+		timeout := c.Configuration.PFCP.RetransTimeout
+		if timeout >= 100*time.Millisecond && timeout <= 10*time.Second {
+			return timeout, PfcpDefaultMaxRetrans
+		}
+	}
 	return PfcpDefaultRetransTimeout, PfcpDefaultMaxRetrans
 }
 
@@ -407,6 +420,9 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.RetransTimeout != 0 && (p.RetransTimeout < 100*time.Millisecond || p.RetransTimeout > 10*time.Second) {
+		return false, fmt.Errorf("pfcp.retransTimeout must be between 100ms and 10s when set")
+	}
 	if p.DispatchWorkerCount > PfcpMaximumDispatchWorkers {
 		return false, fmt.Errorf("pfcp.dispatchWorkerCount must be between 1 and %d when set",
 			PfcpMaximumDispatchWorkers)

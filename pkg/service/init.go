@@ -243,10 +243,23 @@ func (a *SmfApp) Terminate() {
 
 func (a *SmfApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating SMF...")
+	_, haEnabled := smf_context.SMFHARecoveryTime()
+	if haEnabled {
+		// Stop SBI admission before draining handlers that may still use PFCP.
+		a.sbiServer.Stop()
+	}
 	a.pfcpTerminate()
 
 	// no heartbeat PATCH or re-registration PUT may land after the deregistration
 	a.Consumer().WaitHeartbeatStopped()
+	if haEnabled {
+		// Standby retains the logical NF identity and existing subscriptions.
+		if a.metricsServer != nil {
+			a.metricsServer.Stop()
+		}
+		logger.MainLog.Info("SMF HA owner stopped without withdrawing logical NF")
+		return
+	}
 
 	// deregister with NRF
 	err := a.Consumer().SendDeregisterNFInstance()

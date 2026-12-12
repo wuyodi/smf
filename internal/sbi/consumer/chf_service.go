@@ -1,7 +1,12 @@
 package consumer
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +16,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/util"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 )
 
@@ -103,6 +109,19 @@ func (s *nchfService) buildConvergedChargingRequest(smContext *smf_context.SMCon
 	return req
 }
 
+// Prepare the next invocation without changing or sending the unresolved one.
+func (s *nchfService) BuildFinalChargingRequest(sm *smf_context.SMContext, usage []models.Chf_ConvCharging_MultipleUnitUsage) (*smf_context.PendingChargingRequest, error) {
+	sm.ChargingRequestMu.Lock()
+	defer sm.ChargingRequestMu.Unlock()
+	pending := sm.PendingCharging
+	if pending == nil || pending.Kind == smf_context.CHARGING_RELEASE || pending.Body == nil || sm.ChargingSequence != int64(pending.Body.InvocationSequenceNumber)+1 || sm.ChargingSequence > math.MaxInt32 {
+		return nil, fmt.Errorf("cannot queue final charging invocation")
+	}
+	body := s.buildConvergedChargingRequest(sm, usage)
+	body.InvocationSequenceNumber = int32(sm.ChargingSequence)
+	return &smf_context.PendingChargingRequest{Kind: smf_context.CHARGING_RELEASE, URI: pending.URI, DataRef: pending.DataRef, Body: body}, nil
+}
+
 func (s *nchfService) SendConvergedChargingRequest(
 	smContext *smf_context.SMContext,
 	requestType smf_context.RequestType,
@@ -110,9 +129,35 @@ func (s *nchfService) SendConvergedChargingRequest(
 ) (
 	*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails, error,
 ) {
-	logger.ChargingLog.Info("Handle SendConvergedChargingRequest")
+	return s.sendConvergedChargingRequest(smContext, requestType, multipleUnitUsage, false)
+}
 
-	req := s.buildConvergedChargingRequest(smContext, multipleUnitUsage)
+func (s *nchfService) RetryPendingChargingRequest(smContext *smf_context.SMContext) (*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails, error) {
+	return s.sendConvergedChargingRequest(smContext, 0, nil, true)
+}
+
+func (s *nchfService) sendConvergedChargingRequest(smContext *smf_context.SMContext, requestType smf_context.RequestType, multipleUnitUsage []models.Chf_ConvCharging_MultipleUnitUsage, retryOnly bool) (*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails, error) {
+	logger.ChargingLog.Info("Handle SendConvergedChargingRequest")
+	end := smf_context.SMFHAActivity()
+	defer end()
+	smContext.ChargingRequestMu.Lock()
+	defer smContext.ChargingRequestMu.Unlock()
+	if requestType > smf_context.CHARGING_RELEASE {
+		return nil, nil, fmt.Errorf("invalid charging request type")
+	}
+	pending := smContext.PendingCharging
+	if retryOnly {
+		if pending == nil {
+			return nil, nil, nil
+		}
+		requestType = pending.Kind
+	}
+	if pending != nil && pending.Body == nil {
+		return nil, nil, fmt.Errorf("invalid pending CHF request")
+	}
+	if pending != nil && (pending.Kind != requestType || multipleUnitUsage != nil) {
+		return nil, nil, fmt.Errorf("previous CHF invocation is unresolved; retry it before new usage")
+	}
 
 	ctx, pd, err := smf_context.GetSelf().
 		GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, models.Nrf_NFMgmt_NFType_CHF)
@@ -120,22 +165,51 @@ func (s *nchfService) SendConvergedChargingRequest(
 		return nil, pd, err
 	}
 
-	if smContext.SelectedCHFProfile.NfServices == nil {
-		errMsg := "no CHF found"
-		return nil, openapi.ProblemDetailsDataNotFound(errMsg), fmt.Errorf("%s", errMsg)
+	uri := ""
+	if pending != nil {
+		uri = pending.URI
+	} else {
+		uri = util.SearchNFServiceUri(&smContext.SelectedCHFProfile, models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED)
 	}
-
-	var client *ConvCharging.APIClient
-	// Create Converged Charging Client for this SM Context
-	for _, service := range smContext.SelectedCHFProfile.NfServices {
-		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING {
-			client = s.getConvergedChargingClient(service.ApiPrefix)
-		}
-	}
+	client := s.getConvergedChargingClient(uri)
 	if client == nil {
-		errMsg := "no CONVERGEDCHARGING-CHF found"
-		return nil, openapi.ProblemDetailsDataNotFound(errMsg), fmt.Errorf("%s", errMsg)
+		return nil, openapi.ProblemDetailsDataNotFound("no CHF found"), fmt.Errorf("no CONVERGEDCHARGING-CHF found")
 	}
+	if pending == nil {
+		sequence, err := smContext.NextChargingSequence()
+		if err != nil {
+			return nil, nil, err
+		}
+		req := s.buildConvergedChargingRequest(smContext, multipleUnitUsage)
+		req.InvocationSequenceNumber = sequence
+		// Detach caller-owned slices so later reports cannot mutate the replay body.
+		data, err := json.Marshal(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		var saved models.Chf_ConvCharging_ChargingDataRequest
+		if err = json.Unmarshal(data, &saved); err != nil {
+			return nil, nil, err
+		}
+		pending = &smf_context.PendingChargingRequest{Kind: requestType, URI: uri, DataRef: smContext.ChargingDataRef, Body: &saved}
+		smContext.PendingCharging = pending
+	}
+	outcome, err := smf_context.SMFHAChargingPrepare(smContext)
+	if err != nil {
+		return nil, nil, fmt.Errorf("persist CHF intent: %w", err)
+	}
+	if outcome != nil {
+		smContext.ChargingDataRef = outcome.DataRef
+		smContext.PendingCharging = nil
+		return outcome.Response, nil, nil
+	}
+	req := pending.Body
+	accepted := false
+	defer func() {
+		if accepted {
+			smContext.PendingCharging = nil
+		}
+	}()
 
 	// select the appropriate converged charging service based on trigger type
 	switch requestType {
@@ -143,7 +217,9 @@ func (s *nchfService) SendConvergedChargingRequest(
 		postChargingDataRequest := &ConvCharging.ChargingdataPostRequest{
 			RequestBody: req,
 		}
-		rspPost, localErr := client.DefaultApi.ChargingdataPost(ctx, postChargingDataRequest)
+		rspPost, localErr := retryChargingTransport(ctx, func() (*ConvCharging.ChargingdataPostResponse, error) {
+			return client.DefaultApi.ChargingdataPost(ctx, postChargingDataRequest)
+		})
 
 		switch err := localErr.(type) {
 		case openapi.GenericOpenAPIError:
@@ -159,17 +235,24 @@ func (s *nchfService) SendConvergedChargingRequest(
 			return nil, openapi.ProblemDetailsSystemFailure(err.Error()), nil
 		case nil:
 			chargingDataRef := strings.Split(rspPost.Location, "/")
-			smContext.ChargingDataRef = chargingDataRef[len(chargingDataRef)-1]
+			ref := chargingDataRef[len(chargingDataRef)-1]
+			if err := smf_context.SMFHAChargingAccept(smContext, ref, rspPost.Chf_ConvCharging_ChargingDataResponse); err != nil {
+				return nil, nil, err
+			}
+			accepted = true
+			smContext.ChargingDataRef = ref
 			return rspPost.Chf_ConvCharging_ChargingDataResponse, nil, nil
 		default:
 			return nil, nil, openapi.ReportError("server no response")
 		}
 	case smf_context.CHARGING_UPDATE:
 		updateChargingDataRequest := &ConvCharging.ChargingdataChargingDataRefUpdatePostRequest{
-			ChargingDataRef: &smContext.ChargingDataRef,
+			ChargingDataRef: &pending.DataRef,
 			RequestBody:     req,
 		}
-		rspUpdate, localErr := client.DefaultApi.ChargingdataChargingDataRefUpdatePost(ctx, updateChargingDataRequest)
+		rspUpdate, localErr := retryChargingTransport(ctx, func() (*ConvCharging.ChargingdataChargingDataRefUpdatePostResponse, error) {
+			return client.DefaultApi.ChargingdataChargingDataRefUpdatePost(ctx, updateChargingDataRequest)
+		})
 
 		switch err := localErr.(type) {
 		case openapi.GenericOpenAPIError:
@@ -184,16 +267,22 @@ func (s *nchfService) SendConvergedChargingRequest(
 		case error:
 			return nil, openapi.ProblemDetailsSystemFailure(err.Error()), nil
 		case nil:
+			if err := smf_context.SMFHAChargingAccept(smContext, pending.DataRef, rspUpdate.Chf_ConvCharging_ChargingDataResponse); err != nil {
+				return nil, nil, err
+			}
+			accepted = true
 			return rspUpdate.Chf_ConvCharging_ChargingDataResponse, nil, nil
 		default:
 			return nil, nil, openapi.ReportError("server no response")
 		}
 	case smf_context.CHARGING_RELEASE:
 		releaseChargingDataRequest := &ConvCharging.ChargingdataChargingDataRefReleasePostRequest{
-			ChargingDataRef: &smContext.ChargingDataRef,
+			ChargingDataRef: &pending.DataRef,
 			RequestBody:     req,
 		}
-		_, localErr := client.DefaultApi.ChargingdataChargingDataRefReleasePost(ctx, releaseChargingDataRequest)
+		_, localErr := retryChargingTransport(ctx, func() (*ConvCharging.ChargingdataChargingDataRefReleasePostResponse, error) {
+			return client.DefaultApi.ChargingdataChargingDataRefReleasePost(ctx, releaseChargingDataRequest)
+		})
 
 		switch err := localErr.(type) {
 		case openapi.GenericOpenAPIError:
@@ -208,6 +297,10 @@ func (s *nchfService) SendConvergedChargingRequest(
 		case error:
 			return nil, openapi.ProblemDetailsSystemFailure(err.Error()), nil
 		case nil:
+			if err := smf_context.SMFHAChargingAccept(smContext, pending.DataRef, nil); err != nil {
+				return nil, nil, err
+			}
+			accepted = true
 			return nil, nil, nil
 		default:
 			return nil, nil, openapi.ReportError("server no response")
@@ -215,4 +308,15 @@ func (s *nchfService) SendConvergedChargingRequest(
 	default:
 		return nil, nil, openapi.ReportError("invalid request type")
 	}
+}
+
+// Retry one transport failure with the same invocation, timestamp and body.
+// shortcut: crash replay still needs startup journal reconciliation and durable CHF dedup state.
+func retryChargingTransport[T any](ctx context.Context, send func() (T, error)) (T, error) {
+	result, err := send()
+	var networkError net.Error
+	if err == nil || ctx.Err() != nil || !errors.As(err, &networkError) {
+		return result, err
+	}
+	return send()
 }

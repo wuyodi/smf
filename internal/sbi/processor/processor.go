@@ -2,6 +2,7 @@ package processor
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/free5gc/smf/internal/sbi/consumer"
 	"github.com/free5gc/smf/pkg/app"
@@ -20,6 +21,7 @@ type ProcessorSmf interface {
 type Processor struct {
 	ProcessorSmf
 
+	chargingRecovery atomic.Bool
 	activePFCPMu     sync.RWMutex
 	activePFCPClient ActivePFCPClient
 }
