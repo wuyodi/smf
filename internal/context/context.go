@@ -119,6 +119,15 @@ func RetrieveDnnInformation(snssai *models.Snssai, dnn string) *SnssaiSmfDnnInfo
 	return nil
 }
 
+// ReserveLocalSEID keeps restored and interrupted N4 identities out of new allocations.
+func ReserveLocalSEID(seid uint64) {
+	for current := atomic.LoadUint64(&smfContext.LocalSEIDCount); current < seid; current = atomic.LoadUint64(&smfContext.LocalSEIDCount) {
+		if atomic.CompareAndSwapUint64(&smfContext.LocalSEIDCount, current, seid) {
+			return
+		}
+	}
+}
+
 func AllocateLocalSEID() uint64 {
 	return atomic.AddUint64(&smfContext.LocalSEIDCount, 1)
 }

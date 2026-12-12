@@ -15,6 +15,7 @@ import (
 	"github.com/free5gc/openapi/udm/SDM"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/util"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 	"github.com/free5gc/util/nfheartbeat"
 )
@@ -376,7 +377,7 @@ func (s *nnrfService) SendNFDiscoveryUDM() (*models.ProblemDetails, error) {
 		var client *SDM.APIClient
 		for _, service := range smfContext.UDMProfile.NfServices {
 			if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-				client = s.consumer.nudmService.getSubscribeDataManagementClient(service.ApiPrefix)
+				client = s.consumer.nudmService.getSubscribeDataManagementClient(util.SearchNFServiceUri(&smfContext.UDMProfile, service.ServiceName, service.NfServiceStatus))
 			}
 		}
 		if client == nil {

@@ -198,7 +198,7 @@ func (s *nudmService) GetSmData(ctx context.Context, supi string,
 	var client *SDM.APIClient
 	for _, service := range s.consumer.Context().UDMProfile.NfServices {
 		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-			client = s.getSubscribeDataManagementClient(service.ApiPrefix)
+			client = s.getSubscribeDataManagementClient(util.SearchNFServiceUri(&s.consumer.Context().UDMProfile, service.ServiceName, service.NfServiceStatus))
 			if client != nil {
 				break
 			}
@@ -229,7 +229,7 @@ func (s *nudmService) Subscribe(ctx context.Context, smCtx *smf_context.SMContex
 	var client *SDM.APIClient
 	for _, service := range s.consumer.Context().UDMProfile.NfServices {
 		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-			client = s.getSubscribeDataManagementClient(service.ApiPrefix)
+			client = s.getSubscribeDataManagementClient(util.SearchNFServiceUri(&s.consumer.Context().UDMProfile, service.ServiceName, service.NfServiceStatus))
 			if client != nil {
 				break
 			}
@@ -289,7 +289,7 @@ func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 		var client *SDM.APIClient
 		for _, service := range s.consumer.Context().UDMProfile.NfServices {
 			if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NUDM_SDM {
-				client = s.getSubscribeDataManagementClient(service.ApiPrefix)
+				client = s.getSubscribeDataManagementClient(util.SearchNFServiceUri(&s.consumer.Context().UDMProfile, service.ServiceName, service.NfServiceStatus))
 				if client != nil {
 					break
 				}

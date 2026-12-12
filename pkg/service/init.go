@@ -274,6 +274,12 @@ func (a *SmfApp) Start() {
 }
 
 func (a *SmfApp) startActive() {
+	// Read after promotion: a standby's startup scan would miss later sessions.
+	if err := a.processor.ReservePersistedPFCPSEIDs(a.ctx); err != nil {
+		logger.MainLog.Errorf("Reserve persisted PFCP SEIDs: %v", err)
+		a.cancel()
+		return
+	}
 	logger.InitLog.Infoln("Server started")
 
 	a.wg.Add(1)

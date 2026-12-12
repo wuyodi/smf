@@ -11,6 +11,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/util"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 )
 
@@ -129,7 +130,7 @@ func (s *nchfService) SendConvergedChargingRequest(
 	// Create Converged Charging Client for this SM Context
 	for _, service := range smContext.SelectedCHFProfile.NfServices {
 		if service.ServiceName == models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING {
-			client = s.getConvergedChargingClient(service.ApiPrefix)
+			client = s.getConvergedChargingClient(util.SearchNFServiceUri(&smContext.SelectedCHFProfile, service.ServiceName, service.NfServiceStatus))
 		}
 	}
 	if client == nil {
