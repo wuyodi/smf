@@ -31,8 +31,18 @@ func (p *Processor) HandleSessionReportRequest(
 		return ie.CauseSessionContextNotFound, 0
 	}
 
-	smContext.SMLock.Lock()
-	defer smContext.SMLock.Unlock()
+	var tx *smf_context.UsageTransaction
+	if request.ReportType != nil && !p.chargingRecovery.Load() {
+		if rt, err := request.ReportType.ReportType(); err == nil && rt == 2 {
+			tx = smContext.BeginUsage()
+		}
+	}
+	if tx != nil {
+		defer tx.Close()
+	} else {
+		smContext.SMLock.Lock()
+		defer smContext.SMLock.Unlock()
+	}
 
 	upfNodeID := smContext.GetNodeIDByLocalSEID(localSEID)
 	upfAddress := upfNodeID.ResolveNodeIdToIp()
@@ -84,7 +94,7 @@ func (p *Processor) HandleSessionReportRequest(
 		return ie.CauseRequestAccepted, reply.RemoteSEID
 	}
 	defer func() {
-		if cause == ie.CauseRequestAccepted {
+		if tx == nil && cause == ie.CauseRequestAccepted {
 			reply.RemoteSEID = remoteSEID
 			reply.Expires = time.Now().Add(retention)
 			smContext.PFCPReportReplies = append(smContext.PFCPReportReplies, *reply)
@@ -121,6 +131,33 @@ func (p *Processor) HandleSessionReportRequest(
 		if err := smContext.HandleReportsAtomically(request.UsageReport, upfNodeID, ""); err != nil {
 			logger.PfcpLog.Errorf("decode PFCP Session Report Usage Report: %v", err)
 			return ie.CauseMandatoryIEIncorrect, remoteSEID
+		}
+		if tx != nil {
+			reply.RemoteSEID = remoteSEID
+			reply.Expires = time.Now().Add(retention)
+			smContext.PFCPReportReplies = append(smContext.PFCPReportReplies, *reply)
+			usage := buildMultiUnitUsageFromUsageReport(smContext)
+			if len(usage) > 0 {
+				if err := p.Consumer().PrepareUsage(smContext, usage); err != nil {
+					logger.ChargingLog.Errorf("prepare report: %v", err)
+					return ie.CauseSystemFailure, remoteSEID
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				logger.PfcpLog.Errorf("commit usage report: %v", err)
+				return ie.CauseSystemFailure, remoteSEID
+			}
+			if len(usage) > 0 {
+				rsp, pd, err := p.Consumer().SendPreparedUsage(smContext)
+				if err != nil || pd != nil {
+					logger.ChargingLog.Warn("Retaining checkpointed CHF request for retry")
+				} else if rsp != nil && len(rsp.MultipleUnitInformation) > 0 {
+					tx.Finish(func() { p.applyChargingQuotaResponse(smContext, rsp) })
+				} else {
+					tx.Finish(nil)
+				}
+			}
+			return ie.CauseRequestAccepted, remoteSEID
 		}
 		if !p.chargingRecovery.Load() {
 			p.ReportUsageAndUpdateQuota(smContext)
