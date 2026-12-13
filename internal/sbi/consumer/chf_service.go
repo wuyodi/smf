@@ -142,6 +142,49 @@ func (s *nchfService) sendConvergedChargingRequest(smContext *smf_context.SMCont
 	defer end()
 	smContext.ChargingRequestMu.Lock()
 	defer smContext.ChargingRequestMu.Unlock()
+	return s.sendLocked(smContext, requestType, multipleUnitUsage, retryOnly, false)
+}
+
+func (s *nchfService) newInvocation(smContext *smf_context.SMContext, requestType smf_context.RequestType, multipleUnitUsage []models.Chf_ConvCharging_MultipleUnitUsage, uri string) (*smf_context.PendingChargingRequest, error) {
+	sequence, err := smContext.NextChargingSequence()
+	if err != nil {
+		return nil, err
+	}
+	req := s.buildConvergedChargingRequest(smContext, multipleUnitUsage)
+	req.InvocationSequenceNumber = sequence
+	// Detach caller-owned slices so later reports cannot mutate the replay body.
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	var saved models.Chf_ConvCharging_ChargingDataRequest
+	if err = json.Unmarshal(data, &saved); err != nil {
+		return nil, err
+	}
+	return &smf_context.PendingChargingRequest{Kind: requestType, URI: uri, DataRef: smContext.ChargingDataRef, Body: &saved}, nil
+}
+
+// Both calls require the session and charging locks held by UsageTransaction.
+func (s *nchfService) PrepareUsage(sm *smf_context.SMContext, usage []models.Chf_ConvCharging_MultipleUnitUsage) error {
+	uri := util.SearchNFServiceUri(&sm.SelectedCHFProfile, models.Nrf_NFMgmt_ServiceName_NCHF_CONVERGEDCHARGING, models.Nrf_NFMgmt_NFServiceStatus_REGISTERED)
+	if uri == "" || sm.PendingCharging != nil {
+		return fmt.Errorf("cannot stage charging update")
+	}
+	p, err := s.newInvocation(sm, smf_context.CHARGING_UPDATE, usage, uri)
+	if err == nil {
+		sm.PendingCharging = p
+	}
+	return err
+}
+
+func (s *nchfService) SendPreparedUsage(sm *smf_context.SMContext) (*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails, error) {
+	if sm.PendingCharging == nil || sm.PendingCharging.Kind != smf_context.CHARGING_UPDATE {
+		return nil, nil, fmt.Errorf("missing charging update")
+	}
+	return s.sendLocked(sm, smf_context.CHARGING_UPDATE, nil, true, true)
+}
+
+func (s *nchfService) sendLocked(smContext *smf_context.SMContext, requestType smf_context.RequestType, multipleUnitUsage []models.Chf_ConvCharging_MultipleUnitUsage, retryOnly, preserve bool) (*models.Chf_ConvCharging_ChargingDataResponse, *models.ProblemDetails, error) {
 	if requestType > smf_context.CHARGING_RELEASE {
 		return nil, nil, fmt.Errorf("invalid charging request type")
 	}
@@ -176,22 +219,10 @@ func (s *nchfService) sendConvergedChargingRequest(smContext *smf_context.SMCont
 		return nil, openapi.ProblemDetailsDataNotFound("no CHF found"), fmt.Errorf("no CONVERGEDCHARGING-CHF found")
 	}
 	if pending == nil {
-		sequence, err := smContext.NextChargingSequence()
+		pending, err = s.newInvocation(smContext, requestType, multipleUnitUsage, uri)
 		if err != nil {
 			return nil, nil, err
 		}
-		req := s.buildConvergedChargingRequest(smContext, multipleUnitUsage)
-		req.InvocationSequenceNumber = sequence
-		// Detach caller-owned slices so later reports cannot mutate the replay body.
-		data, err := json.Marshal(req)
-		if err != nil {
-			return nil, nil, err
-		}
-		var saved models.Chf_ConvCharging_ChargingDataRequest
-		if err = json.Unmarshal(data, &saved); err != nil {
-			return nil, nil, err
-		}
-		pending = &smf_context.PendingChargingRequest{Kind: requestType, URI: uri, DataRef: smContext.ChargingDataRef, Body: &saved}
 		smContext.PendingCharging = pending
 	}
 	outcome, err := smf_context.SMFHAChargingPrepare(smContext)
@@ -199,14 +230,16 @@ func (s *nchfService) sendConvergedChargingRequest(smContext *smf_context.SMCont
 		return nil, nil, fmt.Errorf("persist CHF intent: %w", err)
 	}
 	if outcome != nil {
-		smContext.ChargingDataRef = outcome.DataRef
-		smContext.PendingCharging = nil
+		if !preserve {
+			smContext.ChargingDataRef = outcome.DataRef
+			smContext.PendingCharging = nil
+		}
 		return outcome.Response, nil, nil
 	}
 	req := pending.Body
 	accepted := false
 	defer func() {
-		if accepted {
+		if accepted && !preserve {
 			smContext.PendingCharging = nil
 		}
 	}()

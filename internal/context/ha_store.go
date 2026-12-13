@@ -26,6 +26,7 @@ type haStore struct {
 	recovery      time.Time
 	restored      int
 	blockedReason string
+	trace         *haTrace
 }
 
 var smfHA *haStore
@@ -130,16 +131,21 @@ func InitializeSMFHA() error {
 	if haOwnedDirectory != dir || os.Getenv("SMF_NF_INSTANCE_ID") == "" {
 		return fmt.Errorf("SMF HA requires local ownership and a fixed NF instance ID")
 	}
+	s := &haStore{dir: dir, recovery: time.Now().UTC().Truncate(time.Second), trace: newHATrace()}
 	dirty, dirtyErr := os.ReadFile(filepath.Join(dir, "dirty"))
 	if dirtyErr != nil && !errors.Is(dirtyErr, os.ErrNotExist) {
 		return dirtyErr
 	}
+	if dirtyErr == nil {
+		s.traceMarker(string(dirty))
+	}
 	if dirtyErr == nil && !validHACommitToken(strings.TrimSpace(string(dirty))) {
+		s.traceEvent("refused", 0, "")
 		return fmt.Errorf("SMF HA refuses checkpoint with unfinished transaction")
 	}
-	s := &haStore{dir: dir, recovery: time.Now().UTC().Truncate(time.Second)}
 	data, err := os.ReadFile(filepath.Join(dir, "checkpoint.json"))
 	if dirtyErr == nil && (err != nil || !matchesHACommit(data, strings.TrimSpace(string(dirty)))) {
+		s.traceEvent("refused", 0, "")
 		return fmt.Errorf("SMF HA refuses checkpoint with unfinished transaction")
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -191,6 +197,7 @@ func InitializeSMFHA() error {
 		return err
 	}
 	smfHA = s
+	s.traceEvent("ready", 0, "")
 	logger.MainLog.Infof("SMF HA owner ready: restored sessions=%d", s.restored)
 	return nil
 }
@@ -231,6 +238,7 @@ func (s *haStore) writeCheckpoint(payload []byte) ([]string, error) {
 	if err = haWrite(s.dir, "checkpoint.json", data); err != nil {
 		return nil, err
 	}
+	s.traceEvent("commit", 0, "")
 	return completed, nil
 }
 
@@ -267,21 +275,31 @@ func SMFHAActivity() func() {
 	}
 	s.mu.Lock()
 	if s.active == 0 {
-		if err := haWrite(s.dir, "dirty", []byte(uuid.NewString()+"\n")); err != nil {
+		token := uuid.NewString()
+		s.traceMarker(token)
+		s.traceEvent("marking", 0, "")
+		if err := haWrite(s.dir, "dirty", []byte(token+"\n")); err != nil {
 			logger.MainLog.Fatalf("SMF HA cannot mark transaction dirty: %v", err)
 		}
 	}
 	s.active++
+	activity := s.traceBegin()
 	s.mu.Unlock()
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.active--
+		s.traceEvent("end", activity, "")
 		if s.active != 0 {
 			return
 		}
 		payload, err := snapshotHACheckpoint(s.recovery)
 		if err != nil {
+			event := "snapshot_blocked"
+			if errors.Is(err, errHAUnstableSession) {
+				event = "unstable_session"
+			}
+			s.traceEvent(event, 0, "")
 			if s.blockedReason != err.Error() {
 				logger.MainLog.Warnf("SMF HA checkpoint remains dirty: %v", err)
 				s.blockedReason = err.Error()
@@ -289,7 +307,9 @@ func SMFHAActivity() func() {
 			return
 		}
 		s.blockedReason = ""
+		s.traceEvent("saving", 0, "")
 		if err = s.save(payload); err != nil {
+			s.traceEvent("save_failed", 0, "")
 			logger.MainLog.Fatalf("SMF HA checkpoint commit failed: %v", err)
 		}
 	}

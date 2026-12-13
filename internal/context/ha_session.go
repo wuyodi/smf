@@ -2,6 +2,7 @@ package context
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -11,6 +12,8 @@ import (
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/sirupsen/logrus"
 )
+
+var errHAUnstableSession = errors.New("HA checkpoint requires a stable IPv4 session")
 
 // HA session version 1 supports active IPv4 sessions with single-hop paths.
 // Graph edges use IDs; locks, callbacks and topology objects are never decoded.
@@ -75,7 +78,7 @@ func validateHASession(s *SMContext) error {
 		s.chargingReleaseNext != nil || s.PFCPReleaseDone || s.PDUSessionRelease_DUE_TO_DUP_PDU_ID || s.chargingReleaseDone ||
 		len(s.QosFlowsToBeForwarded) != 0 ||
 		(s.UpCnxState != models.Smf_PDUSess_UpCnxState_ACTIVATED && s.UpCnxState != models.Smf_PDUSess_UpCnxState_DEACTIVATED) {
-		return fmt.Errorf("HA checkpoint requires a stable IPv4 session")
+		return errHAUnstableSession
 	}
 	if s.UpCnxState == models.Smf_PDUSess_UpCnxState_DEACTIVATED {
 		for _, path := range s.Tunnel.DataPathPool {

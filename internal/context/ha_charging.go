@@ -20,10 +20,11 @@ type ChargingOutcome struct {
 }
 
 type chargingJournal struct {
-	Version    int
-	SessionRef string
-	Request    *PendingChargingRequest
-	Outcome    *ChargingOutcome
+	Version         int
+	SessionRef      string
+	Request         *PendingChargingRequest
+	Outcome         *ChargingOutcome
+	UsageCheckpoint string `json:",omitempty"`
 }
 
 // The caller holds ChargingRequestMu and an HA activity throughout the request.
@@ -260,6 +261,27 @@ func (s *haStore) inspectChargingJournal(payload []byte, completed *[]string) er
 			return fmt.Errorf("unresolved charging invocation is absent from checkpoint")
 		} else if completed != nil {
 			*completed = append(*completed, entry.Name())
+		}
+	}
+	// A crash between checkpoint publication and journal promotion can
+	// leave exactly one matching staged update. Unpublished stages are
+	// ignored. Never repair a different invocation or corrupt canonical file.
+	if len(pending) == 1 {
+		for ref := range pending {
+			sm := sessions[ref]
+			staged, e := readChargingJournal(dir, usageStage)
+			if e == nil && cp.ChargingReleases[ref] == nil && staged.Outcome == nil &&
+				staged.UsageCheckpoint == fmt.Sprintf("%x", sha256.Sum256(payload)) &&
+				sm.PendingCharging.Kind == CHARGING_UPDATE && matchingChargingIntent(staged, sm) == nil {
+				_, name, e := s.chargingJournalPath(sm)
+				if e != nil {
+					return e
+				}
+				if completed == nil {
+					return promoteUsage(dir, name)
+				}
+				return nil
+			}
 		}
 	}
 	if len(pending) != 0 {
