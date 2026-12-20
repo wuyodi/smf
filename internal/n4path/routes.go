@@ -23,6 +23,23 @@ type Pair struct {
 }
 
 func (p Pair) call(ctx context.Context, side, action string) (string, error) {
+	slot, err := p.request(ctx, side, action)
+	if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+		return slot, err
+	}
+	if action == "status" {
+		return p.request(ctx, side, action)
+	}
+	// A lost acknowledgement may follow a successful write. Never replay it blindly.
+	if target, ok := strings.CutPrefix(action, "select/"); ok {
+		if actual, checkErr := p.request(ctx, side, "status"); checkErr == nil && actual == target {
+			return actual, nil
+		}
+	}
+	return "", err
+}
+
+func (p Pair) request(ctx context.Context, side, action string) (string, error) {
 	socket := filepath.Join(p.Dir, p.Peer+"."+side+".sock")
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -41,6 +58,9 @@ func (p Pair) call(ctx context.Context, side, action string) (string, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
 	if err != nil {
 		return "", err
+	}
+	if resp.StatusCode == http.StatusGatewayTimeout {
+		return "", fmt.Errorf("%s %s: %w", side, action, context.DeadlineExceeded)
 	}
 	result := strings.TrimSpace(string(body))
 	if resp.StatusCode != http.StatusOK || (result != "a" && result != "b" && result != "none") {

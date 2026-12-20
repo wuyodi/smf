@@ -133,7 +133,7 @@ func (p *Processor) restoreRestartedHAPeer(ctx context.Context, upf *smf_context
 	}
 	upf.SetRecoveryTimeStamp(epoch)
 	association := upf.EstablishAssociation(ctx)
-	if err := p.restoreUPFSessions(association, upf, sessions); err != nil {
+	if err := p.restoreUPFSessions(association, upf, sessions, nil); err != nil {
 		upf.CancelAssociation()
 		return err
 	}

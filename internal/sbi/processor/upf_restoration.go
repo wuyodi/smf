@@ -14,23 +14,37 @@ import (
 
 // restoreUPFSessions requires a new association with an UPF that discarded the old
 // association's sessions. It never retries an uncertain establishment as a new transaction.
-func (p *Processor) restoreUPFSessions(ctx context.Context, upf *smf_context.UPF, sessions []*smf_context.SMContext) error {
+func (p *Processor) restoreUPFSessions(ctx context.Context, upf *smf_context.UPF, sessions []*smf_context.SMContext, isolate func(*smf_context.SMContext)) error {
 	client, ok := p.getActivePFCPClient().(SessionEstablishmentPFCPClient)
 	if !ok {
 		return fmt.Errorf("restoration PFCP client unavailable")
 	}
+	restored := 0
 	for _, sm := range sessions {
-		if err := p.restoreUPFSession(ctx, client, upf, sm); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		sm.SMLock.Lock()
+		err := p.restoreUPFSession(ctx, client, upf, sm)
+		if errors.Is(err, pfcp_message.ErrURRRestoration) && isolate != nil {
+			pc := sm.PFCPContext[upf.NodeID.ResolveNodeIdToIp().String()]
+			pc.RemoteSEID = 0
+			logger.MainLog.Errorf("HA UPF isolating session SEID=%d: %v", pc.LocalSEID, err)
+			isolate(sm)
+			sm.SMLock.Unlock()
+			continue
+		}
+		sm.SMLock.Unlock()
+		if err != nil {
+			return err
+		}
+		restored++
 	}
-	logger.MainLog.Infof("HA UPF restoration completed: sessions=%d", len(sessions))
+	logger.MainLog.Infof("HA UPF restoration completed: sessions=%d isolated=%d", restored, len(sessions)-restored)
 	return nil
 }
 
 func (p *Processor) restoreUPFSession(ctx context.Context, client SessionEstablishmentPFCPClient, upf *smf_context.UPF, sm *smf_context.SMContext) error {
-	sm.SMLock.Lock()
-	defer sm.SMLock.Unlock()
 	request, err := pfcp_message.BuildSessionRestorationRequest(sm, upf)
 	if err != nil {
 		return err

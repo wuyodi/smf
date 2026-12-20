@@ -100,7 +100,11 @@ func (a *agent) serve(w http.ResponseWriter, r *http.Request) {
 		result, err = a.action(ctx, r.PathValue("action"), r.PathValue("slot"))
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		status := http.StatusServiceUnavailable
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			status = http.StatusGatewayTimeout
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	fmt.Fprintln(w, result)

@@ -2,13 +2,54 @@ package n4path
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
+
+func TestAgentTimeoutRecovery(t *testing.T) {
+	p := Pair{Dir: t.TempDir(), Peer: "192.0.2.8"}
+	ln, err := net.Listen("unix", filepath.Join(p.Dir, p.Peer+".smf.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reads, writes atomic.Int32
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			if reads.Add(1) == 1 {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			}
+		case "/select/b", "/select/a":
+			writes.Add(1)
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		fmt.Fprintln(w, "b")
+	})}
+	go func() { _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close() })
+	for _, action := range []string{"status", "select/b"} {
+		got, err := p.call(context.Background(), "smf", action)
+		if err != nil || got != "b" {
+			t.Fatalf("%s: %s %v", action, got, err)
+		}
+	}
+	if _, err := p.call(context.Background(), "smf", "select/a"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unconfirmed selection: %v", err)
+	}
+	if writes.Load() != 2 || reads.Load() != 4 {
+		t.Fatalf("reads=%d writes=%d", reads.Load(), writes.Load())
+	}
+}
 
 func TestPairSwitchRollback(t *testing.T) {
 	for _, partial := range []bool{true, false} {

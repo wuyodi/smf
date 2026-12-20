@@ -42,8 +42,8 @@ func TestN4PathHeartbeat(t *testing.T) {
 		{"normal", 0, 0, true},
 		{"transient", 0, 0, true},
 		{"switch", 1, 0, true},
-		{"both down", 0, 0, false},
-		{"verify fails", 1, 1, false},
+		{"both down", 0, 0, true},
+		{"verify fails", 1, 1, true},
 		{"restart", 1, 0, false},
 		{"invalid reply", 0, 0, false},
 		{"cancel", 0, 0, false},
@@ -111,6 +111,18 @@ func TestN4PathHeartbeat(t *testing.T) {
 			if routes.switches != tc.switches || routes.rollbacks != tc.rollbacks {
 				t.Fatalf("switches=%d rollbacks=%d", routes.switches, routes.rollbacks)
 			}
+			if tc.name == "both down" || tc.name == "verify fails" {
+				if upf.IsAvailable() == nil {
+					t.Fatal("admitted new session work during path outage")
+				}
+				tc.name = "normal"
+				if err := p.doPfcpHeartbeat(ctx, upf, "test"); err != nil || upf.IsAvailable() != nil {
+					t.Fatalf("failed to resume retained association: %v", err)
+				}
+				if _, gen := upf.AssociationStateAndGeneration(); gen != before {
+					t.Fatal("replaced association on path recovery")
+				}
+			}
 			if tc.name == "transient" && calls != 2 {
 				t.Fatal("missing retry within grace")
 			}
@@ -121,6 +133,26 @@ func TestN4PathHeartbeat(t *testing.T) {
 				t.Fatal("switched without probe")
 			}
 		})
+	}
+}
+
+func TestN4OutageRecoveryTimestamp(t *testing.T) {
+	upf := newActiveAssociationTestUPF(t)
+	epoch := time.Now().Truncate(time.Second)
+	upf.SetRecoveryTimeStamp(epoch)
+	_, generation := upf.AssociationStateAndGeneration()
+	if !upf.SetN4Unavailable(generation, true) {
+		t.Fatal("failed to gate new work")
+	}
+	if err := acceptHeartbeatRecoveryTime(upf, "test", generation, epoch.Add(-time.Second)); err != nil || upf.IsAvailable() == nil {
+		t.Fatalf("an older heartbeat must leave the gate closed: %v", err)
+	}
+	if err := acceptHeartbeatRecoveryTime(upf, "test", generation, epoch.Add(time.Second)); err == nil || upf.IsAssociated() == nil {
+		t.Fatal("a newer heartbeat must invalidate the retained association")
+	}
+	upf.EstablishAssociation(context.Background())
+	if upf.SetN4Unavailable(generation, true) || upf.IsAvailable() != nil {
+		t.Fatal("stale outage affected the replacement association")
 	}
 }
 

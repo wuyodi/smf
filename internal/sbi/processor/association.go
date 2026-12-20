@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -75,7 +76,7 @@ func (p *Processor) ToBeAssociatedWithUPF(smfPfcpContext context.Context, upf *s
 			return
 		}
 		if len(restore) != 0 {
-			if err := p.restoreUPFSessions(associationContext, upf, restore); err != nil {
+			if err := p.restoreUPFSessions(associationContext, upf, restore, p.releaseAffectedSession); err != nil {
 				logger.MainLog.Errorf("HA UPF restoration failed: %v", err)
 				p.releaseAllResourcesOfUPF(upf, upfStr)
 				upf.CancelAssociation()
@@ -299,6 +300,11 @@ func (p *Processor) doPfcpHeartbeat(
 		Port: pfcpPeerPort,
 	})
 	if err != nil {
+		if errors.Is(err, errN4Unavailable) && ctx.Err() == nil && upf.SetN4Unavailable(associationGeneration, true) {
+			// The next heartbeat retries both paths without destructive Association Setup.
+			logger.MainLog.Warnf("Retaining PFCP association to UPF%s: %v", upfStr, err)
+			return nil
+		}
 		upf.CancelAssociationIfGeneration(associationGeneration)
 		return fmt.Errorf("SendHeartbeatRequest error: %w", err)
 	}
@@ -326,6 +332,9 @@ func acceptHeartbeatRecoveryTime(
 		return fmt.Errorf("discard PFCP Heartbeat Response from stale association generation")
 	}
 	if !restarted {
+		if recoveryTime.Equal(upf.RecoveryTimeStamp()) {
+			upf.SetN4Unavailable(associationGeneration, false)
+		}
 		return nil
 	}
 	upf.CancelAssociationIfGeneration(associationGeneration)
@@ -348,18 +357,23 @@ func (p *Processor) releaseAllResourcesOfUPF(upf *smf_context.UPF, upfStr string
 	upf.ProcEachSMContext(func(smContext *smf_context.SMContext) {
 		smContext.SMLock.Lock()
 		defer smContext.SMLock.Unlock()
-		switch smContext.State() {
-		case smf_context.Active, smf_context.ModificationPending, smf_context.PFCPModification:
-			needToSendNotify, removeContext := p.requestAMFToReleasePDUResources(smContext)
-			if needToSendNotify {
-				p.SendReleaseNotification(smContext)
-			}
-			if removeContext {
-				// Notification has already been sent, if it is needed
-				p.RemoveSMContextFromAllNF(smContext, false)
-			}
-		}
+		p.releaseAffectedSession(smContext)
 	})
+}
+
+// Caller holds SMLock.
+func (p *Processor) releaseAffectedSession(smContext *smf_context.SMContext) {
+	switch smContext.State() {
+	case smf_context.Active, smf_context.ModificationPending, smf_context.PFCPModification:
+		needToSendNotify, removeContext := p.requestAMFToReleasePDUResources(smContext)
+		if needToSendNotify {
+			p.SendReleaseNotification(smContext)
+		}
+		if removeContext {
+			// Notification has already been sent, if it is needed
+			p.RemoveSMContextFromAllNF(smContext, false)
+		}
+	}
 }
 
 func (p *Processor) requestAMFToReleasePDUResources(

@@ -118,8 +118,16 @@ func TestN4Namespaces(t *testing.T) {
 	link("net2", "down")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := p.doPfcpHeartbeat(ctx, upf, peer); err == nil || ctx.Err() != nil || upf.IsAssociated() == nil {
-		t.Fatalf("expected bounded dual failure and handoff to normal recovery: %v", err)
+	if err := p.doPfcpHeartbeat(ctx, upf, peer); err != nil || ctx.Err() != nil || upf.IsAssociated() != nil || upf.IsAvailable() == nil {
+		t.Fatalf("expected a retained but unavailable association: %v", err)
 	}
-	t.Log("both paths unavailable, legacy recovery reached")
+	if out, err := exec.Command("tc", "qdisc", "del", "dev", "net3", "root").CombinedOutput(); err != nil {
+		t.Fatalf("restore standby: %s %v", out, err)
+	}
+	heartbeat()
+	if err := upf.IsAvailable(); err != nil {
+		t.Fatal(err)
+	}
+	modify()
+	t.Log("recovered on standby with original association and SEIDs")
 }

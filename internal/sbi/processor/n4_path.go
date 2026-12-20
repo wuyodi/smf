@@ -15,6 +15,8 @@ import (
 	"github.com/free5gc/smf/pkg/factory"
 )
 
+var errN4Unavailable = errors.New("N4 path unavailable")
+
 type pathSwitch interface {
 	Probe(context.Context) (string, error)
 	Switch(context.Context, string) (func() error, error)
@@ -114,7 +116,7 @@ func (p *Processor) pathHeartbeat(ctx context.Context, client ActivePFCPClient, 
 		// One bounded final check covers a standby that recovered during grace.
 		slot, err := routes.Probe(change)
 		if err != nil {
-			return nil, fmt.Errorf("N4 standby unavailable for %v: %w", peer, err)
+			return nil, fmt.Errorf("%w: standby unavailable for %v: %w", errN4Unavailable, peer, err)
 		}
 		target = slot
 	}
@@ -123,13 +125,17 @@ func (p *Processor) pathHeartbeat(ctx context.Context, client ActivePFCPClient, 
 	}
 	undo, err := routes.Switch(change, target)
 	if err != nil {
-		return nil, fmt.Errorf("switch N4 for %v: %w", peer, err)
+		return nil, fmt.Errorf("%w: switch N4 for %v: %w", errN4Unavailable, peer, err)
 	}
 	verify, finish := context.WithTimeout(ctx, paths.grace)
 	defer finish()
 	response, err := client.SendHeartbeatRequest(verify, peer)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("verify N4 path %s for %v: %w", target, peer, err), undo())
+		verifyErr := errors.Join(fmt.Errorf("verify N4 path %s for %v: %w", target, peer, err), undo())
+		if pathFailure(err) {
+			return nil, errors.Join(errN4Unavailable, verifyErr)
+		}
+		return nil, verifyErr
 	}
 	logger.MainLog.Infof("N4 path %s for %v answered Heartbeat, checking peer recovery timestamp", target, peer)
 	return response, nil
