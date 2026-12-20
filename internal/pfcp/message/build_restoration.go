@@ -1,6 +1,7 @@
 package message
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 
@@ -8,6 +9,9 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 	wire "github.com/wmnsk/go-pfcp/message"
 )
+
+// ErrURRRestoration identifies a local failure before any PFCP transaction.
+var ErrURRRestoration = errors.New("cannot restore URR")
 
 // BuildSessionRestorationRequest rebuilds only committed rules, without changing
 // the live SMF graph. The caller holds SMLock throughout build and response commit.
@@ -69,11 +73,11 @@ func BuildSessionRestorationRequest(sm *context.SMContext, upf *context.UPF) (*w
 		}
 		for _, urr := range pdr.URR {
 			if urr == nil || sm.GetUrrState(upf.UUID(), urr.URRID) != context.RULE_CREATE {
-				return nil, fmt.Errorf("uncommitted URR")
+				return nil, fmt.Errorf("%w: uncommitted URR on PDR %d", ErrURRRestoration, id)
 			}
 			// Lost usage must not grant a subscriber the original online quota again.
 			if urr.VolumeQuota != 0 || !urr.QuotaValidityTime.IsZero() {
-				return nil, fmt.Errorf("online quota restoration requires durable usage accounting")
+				return nil, fmt.Errorf("%w %d: online quota restoration requires durable usage accounting", ErrURRRestoration, urr.URRID)
 			}
 			urrs[urr.URRID] = urr
 		}
@@ -103,7 +107,7 @@ func BuildSessionRestorationRequest(sm *context.SMContext, upf *context.UPF) (*w
 	for _, id := range sortedRuleIDs(urrs) {
 		i, e := newCreateURRIE(urrs[id])
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%w %d: %w", ErrURRRestoration, id, e)
 		}
 		ies = append(ies, i)
 	}

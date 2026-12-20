@@ -63,7 +63,12 @@ func TestRestorationPreservesRulesAndRejectsUncertainState(t *testing.T) {
 	urr.VolumeQuota = 100
 	_, err = pfcp_message.BuildSessionRestorationRequest(sm, upf)
 	require.ErrorContains(t, err, "durable usage")
+	require.ErrorIs(t, err, pfcp_message.ErrURRRestoration)
 	urr.VolumeQuota = 0
+	urr.MeasureMethod = "unsupported"
+	_, err = pfcp_message.BuildSessionRestorationRequest(sm, upf)
+	require.ErrorIs(t, err, pfcp_message.ErrURRRestoration)
+	urr.MeasureMethod = context.MesureMethodVol
 	sm.SetState(context.ModificationPending)
 	_, err = pfcp_message.BuildSessionRestorationRequest(sm, upf)
 	require.ErrorContains(t, err, "stable active")

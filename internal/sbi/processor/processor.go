@@ -21,6 +21,7 @@ type ProcessorSmf interface {
 type Processor struct {
 	ProcessorSmf
 
+	paths            *heartbeatPaths
 	chargingRecovery atomic.Bool
 	activePFCPMu     sync.RWMutex
 	activePFCPClient ActivePFCPClient

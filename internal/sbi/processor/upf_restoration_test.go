@@ -71,7 +71,30 @@ func TestUPFRestorationCommitsOnlyValidatedResponse(t *testing.T) {
 			}}
 			p := &Processor{}
 			p.SetActivePFCPClient(client)
-			err := p.restoreUPFSessions(context.Background(), upf, []*smf_context.SMContext{sm})
+			sessions := []*smf_context.SMContext{sm}
+			var isolated []*smf_context.SMContext
+			if mode == "accepted" {
+				bad := smf_context.NewSMContext("uncommitted", 1)
+				t.Cleanup(func() { smf_context.RemoveSMContext(bad.Ref) })
+				bad.SetState(smf_context.Active)
+				bad.PDUAddress = net.ParseIP("10.60.0.2")
+				uncommitted := *pdr
+				uncommitted.URR = []*smf_context.URR{{URRID: 4}}
+				bad.PFCPContext["192.0.2.210"] = &smf_context.PFCPSessionContext{
+					LocalSEID: 11, RemoteSEID: 21, PDRs: map[uint16]*smf_context.PDR{1: &uncommitted},
+				}
+				sessions = append([]*smf_context.SMContext{bad}, sessions...)
+			}
+			err := p.restoreUPFSessions(context.Background(), upf, sessions, func(failed *smf_context.SMContext) {
+				isolated = append(isolated, failed)
+			})
+			if mode == "accepted" {
+				require.Len(t, isolated, 1)
+				require.Same(t, sessions[0], isolated[0])
+				require.Zero(t, isolated[0].PFCPContext["192.0.2.210"].RemoteSEID)
+			} else {
+				require.Empty(t, isolated)
+			}
 			require.Equal(t, 1, client.calls, "request must be sent exactly once; restoration error: %v", err)
 			if mode == "accepted" || mode == "optional-absent" {
 				require.NoError(t, err)

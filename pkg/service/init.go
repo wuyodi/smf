@@ -85,6 +85,7 @@ func NewApp(
 	if err != nil {
 		return nil, err
 	}
+	processor.ConfigureN4Paths(cfg.Configuration.PFCP)
 	smf.processor = processor
 
 	// TODO: Initialize sbi server

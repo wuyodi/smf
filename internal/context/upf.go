@@ -83,6 +83,7 @@ type UPF struct {
 	associationContext    context.Context
 	cancelAssociation     context.CancelFunc
 	associationGeneration uint64
+	n4Unavailable         bool
 	associationLifecycle  bool
 	draining              atomic.Bool
 	retired               atomic.Bool
@@ -244,6 +245,7 @@ func (upf *UPF) EstablishAssociation(parent context.Context) context.Context {
 	upf.associationMu.Lock()
 	previousCancel := upf.cancelAssociation
 	upf.associationGeneration++
+	upf.n4Unavailable = false
 	generation := upf.associationGeneration
 	upf.associationContext = associationContext
 	upf.cancelAssociation = cancel
@@ -394,6 +396,17 @@ func (upf *UPF) IsAssociationReleasing() bool {
 	return upf.AssociationState() == AssociationReleasing
 }
 
+// SetN4Unavailable gates new work without discarding an established peer's rules.
+func (upf *UPF) SetN4Unavailable(generation uint64, unavailable bool) bool {
+	upf.associationMu.Lock()
+	defer upf.associationMu.Unlock()
+	if upf.associationGeneration != generation || upf.associationState != AssociationEstablished {
+		return false
+	}
+	upf.n4Unavailable = unavailable
+	return true
+}
+
 // IsAvailable permits new PFCP Session Establishment and Modification only on
 // a fully established association. Releasing remains associated for reports
 // and Session Deletion, but is not available for new session work.
@@ -406,6 +419,9 @@ func (upf *UPF) IsAvailable() error {
 // isAvailableLocked reports whether new work may be added to the current
 // association. The caller must hold associationMu for reading or writing.
 func (upf *UPF) isAvailableLocked() error {
+	if upf.n4Unavailable && upf.associationState == AssociationEstablished {
+		return fmt.Errorf("UPF[%s] N4 path unavailable", upf.NodeID.ResolveNodeIdToIp())
+	}
 	if upf.associationState != AssociationEstablished {
 		return fmt.Errorf("UPF[%s] is not available for PFCP session work (association state=%s)",
 			upf.NodeID.ResolveNodeIdToIp().String(), upf.associationState)
@@ -418,7 +434,7 @@ func (upf *UPF) isAvailableLocked() error {
 // semantics required for new rule allocation.
 func (upf *UPF) ruleAllocationAvailableLocked() error {
 	if upf.associationState == AssociationEstablished {
-		return nil
+		return upf.isAvailableLocked()
 	}
 	if upf.associationState == AssociationReleasing {
 		return fmt.Errorf("UPF[%s] is not available for new PFCP rule allocation (association state=%s)",
