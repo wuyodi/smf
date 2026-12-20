@@ -12,6 +12,7 @@ import (
 )
 
 type RcvPfcpMsg struct {
+	Err        error
 	RemoteAddr net.UDPAddr
 	Msg        message.Message
 	Rx         *RxTransaction
@@ -193,7 +194,7 @@ func (tx *TxTransaction) handleTimeout(generation uint64) {
 	}()
 
 	if shouldComplete {
-		tx.complete(RcvPfcpMsg{Msg: nil})
+		tx.complete(RcvPfcpMsg{Err: context.DeadlineExceeded})
 		return
 	}
 	if len(packet) == 0 {

@@ -7,8 +7,10 @@ package factory
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -353,6 +355,10 @@ func (t *Tls) validate() (bool, error) {
 }
 
 type PFCP struct {
+	// A positive grace includes the transport's retransmissions. Routing is opt-in per peer.
+	PathGracePeriod               time.Duration `yaml:"pathGracePeriod,omitempty" valid:"type(time.Duration),optional"`
+	PathAgentDir                  string        `yaml:"pathAgentDir,omitempty" valid:"optional"`
+	PathPeers                     []string      `yaml:"pathPeers,omitempty" valid:"optional"`
 	RetransTimeout                time.Duration `yaml:"retransTimeout,omitempty" valid:"type(time.Duration),optional"`
 	ListenAddr                    string        `yaml:"listenAddr,omitempty" valid:"host,required"`
 	ExternalAddr                  string        `yaml:"externalAddr,omitempty" valid:"host,required"`
@@ -420,6 +426,20 @@ func (c *Config) GetPfcpAssociationReleaseWorkerCount() int {
 }
 
 func (p *PFCP) validate() (bool, error) {
+	if p.PathGracePeriod != 0 && (p.PathGracePeriod < 100*time.Millisecond || p.PathGracePeriod > 2*time.Minute || p.HeartbeatInterval <= 0) {
+		return false, fmt.Errorf("pfcp.pathGracePeriod requires heartbeatInterval and must be 100ms–2m")
+	}
+	if p.PathAgentDir != "" || len(p.PathPeers) > 0 {
+		if !filepath.IsAbs(p.PathAgentDir) || len(p.PathPeers) == 0 || p.PathGracePeriod == 0 {
+			return false, fmt.Errorf("N4 path switching requires an absolute pathAgentDir, pathPeers and pathGracePeriod")
+		}
+		for _, peer := range p.PathPeers {
+			ip, err := netip.ParseAddr(peer)
+			if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+				return false, fmt.Errorf("invalid IPv4 path peer %q", peer)
+			}
+		}
+	}
 	if p.RetransTimeout != 0 && (p.RetransTimeout < 100*time.Millisecond || p.RetransTimeout > 10*time.Second) {
 		return false, fmt.Errorf("pfcp.retransTimeout must be between 100ms and 10s when set")
 	}

@@ -212,10 +212,15 @@ func (p *Processor) setupPfcpAssociation(
 		return fmt.Errorf("go-pfcp active client is not configured")
 	}
 
-	response, err := client.SendAssociationSetupRequest(ctx, &net.UDPAddr{
-		IP:   upf.NodeID.ResolveNodeIdToIp(),
-		Port: pfcpPeerPort,
-	})
+	peer := &net.UDPAddr{IP: upf.NodeID.ResolveNodeIdToIp(), Port: pfcpPeerPort}
+	// A managed peer may already be isolated at cold start or after both
+	// paths failed. Probe before Setup, never replay Setup to test a path.
+	if p.paths != nil && p.paths.peers[peer.IP.String()] != nil {
+		if _, err := p.pathHeartbeat(ctx, client, peer); err != nil {
+			return fmt.Errorf("N4 path before association setup: %w", err)
+		}
+	}
+	response, err := client.SendAssociationSetupRequest(ctx, peer)
 	if err != nil {
 		return err
 	}
@@ -289,7 +294,7 @@ func (p *Processor) doPfcpHeartbeat(
 		return fmt.Errorf("go-pfcp active client is not configured")
 	}
 
-	response, err := client.SendHeartbeatRequest(ctx, &net.UDPAddr{
+	response, err := p.pathHeartbeat(ctx, client, &net.UDPAddr{
 		IP:   upf.NodeID.ResolveNodeIdToIp(),
 		Port: pfcpPeerPort,
 	})

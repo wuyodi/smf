@@ -61,7 +61,7 @@ func (p *Processor) resumeSMFHAAssociation(ctx context.Context, upf *smf_context
 	}
 	defer upf.FailAssociationSetup()
 	peer := &net.UDPAddr{IP: upf.NodeID.ResolveNodeIdToIp(), Port: pfcpPeerPort}
-	response, err := client.SendHeartbeatRequest(ctx, peer)
+	response, err := p.pathHeartbeat(ctx, client, peer)
 	if err != nil && os.Getenv("SMF_HA_RESTORE_UPF") == "1" {
 		logger.MainLog.Info("SMF HA waiting for UPF before serving SBI; retaining local ownership")
 	}
@@ -72,7 +72,7 @@ func (p *Processor) resumeSMFHAAssociation(ctx context.Context, upf *smf_context
 			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
-		response, err = client.SendHeartbeatRequest(ctx, peer)
+		response, err = p.pathHeartbeat(ctx, client, peer)
 	}
 	if err != nil {
 		return fmt.Errorf("SMF HA peer heartbeat: %w", err)

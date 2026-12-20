@@ -471,7 +471,13 @@ func (s *PfcpServer) sendRequest(
 			if err := ctx.Err(); err != nil {
 				return nil, fmt.Errorf("send PFCP request to %v: %w", addr, err)
 			}
-			return nil, fmt.Errorf("PFCP request to %v timed out", addr)
+			if errors.Is(received.Err, context.DeadlineExceeded) {
+				return nil, fmt.Errorf("PFCP request to %v timed out: %w", addr, received.Err)
+			}
+			if received.Err != nil {
+				return nil, fmt.Errorf("PFCP request to %v: %w", addr, received.Err)
+			}
+			return nil, fmt.Errorf("PFCP request to %v aborted", addr)
 		}
 		return received.Msg, nil
 	}
@@ -515,11 +521,15 @@ func (s *PfcpServer) sendReqTo(
 	}
 	tx, err := s.newTxTransaction(addr, response)
 	if err != nil {
+		// Allocation failures never started a timer. Wake sendRequest without
+		// misclassifying an exhausted sequence allocator as path loss.
+		response <- RcvPfcpMsg{Err: err}
+		close(response)
 		return err
 	}
 	tx.watchContext(ctx)
 	if err = tx.send(msg); err != nil {
-		tx.complete(RcvPfcpMsg{Msg: nil})
+		tx.complete(RcvPfcpMsg{Err: err})
 		return err
 	}
 	return nil
